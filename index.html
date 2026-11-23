@@ -1,0 +1,497 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#e8f1df">
+  <title>熊大熊二砍树大作战</title>
+  <style>
+    :root {
+      --ink: #3d382d; --muted: #837c6c; --cream: #fffaf0;
+      --green: #476a45; --green-dark: #304e36; --gold: #dca33a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; padding: 24px 16px 30px; display: grid; place-items: center;
+      color: var(--ink); font-family: ui-rounded, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      background: radial-gradient(ellipse at 12% 8%, #fff9e9 0, transparent 34%),
+        radial-gradient(ellipse at 90% 90%, #d9e8d0 0, transparent 38%), #edf0df;
+    }
+    button { font: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+    .game { width: min(100%, 970px); }
+    .topbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin: 0 4px 15px; }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-icon { width: 52px; height: 52px; display: grid; place-items: center; border: 2px solid #d7e1c8; border-radius: 17px; background: #f8f7e9; box-shadow: 0 5px 0 #cbd9bb; font-size: 30px; }
+    h1 { margin: 0; font-size: clamp(21px, 4vw, 30px); letter-spacing: .035em; line-height: 1.15; }
+    .subtitle { margin: 5px 0 0; color: var(--muted); font-size: 13px; }
+    .stats { display: flex; align-items: center; gap: 9px; }
+    .stat { min-width: 84px; padding: 8px 12px; border: 1px solid #e5dfc9; border-radius: 14px; background: var(--cream); box-shadow: 0 3px 0 #ded7c1; text-align: center; }
+    .stat-label { display: block; color: var(--muted); font-size: 11px; }
+    .stat-value { display: block; margin-top: 2px; font-size: 22px; font-weight: 850; line-height: 1.1; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) 218px; gap: 17px; align-items: stretch; }
+    .scene-wrap { position: relative; min-width: 0; overflow: hidden; border: 8px solid #fff9ec; border-radius: 23px; background: #b8d8b5; box-shadow: 0 9px 0 #d4c9ae, 0 18px 35px #473b2420; }
+    canvas { display: block; width: 100%; aspect-ratio: 1.6; touch-action: none; }
+    .overlay { position: absolute; inset: 0; display: grid; place-items: center; padding: 18px; background: #1e322d73; backdrop-filter: blur(3px); }
+    .overlay[hidden] { display: none; }
+    .dialog { width: min(100%, 390px); padding: 23px 24px 21px; border: 2px solid #eee0bd; border-radius: 23px; background: var(--cream); box-shadow: 0 8px 0 #ac976b; text-align: center; animation: pop .18s ease-out; }
+    @keyframes pop { from { transform: translateY(8px) scale(.97); opacity: .6; } to { transform: none; opacity: 1; } }
+    .dialog-emoji { font-size: 39px; line-height: 1.1; }
+    .dialog h2 { margin: 8px 0 7px; font-size: 23px; }
+    .dialog p { margin: 0 auto 15px; max-width: 310px; color: var(--muted); font-size: 13px; line-height: 1.7; }
+    .choice-label { margin: 14px 0 8px; font-size: 12px; font-weight: 800; color: #71664f; }
+    .choices { display: flex; justify-content: center; gap: 10px; margin-bottom: 15px; }
+    .choice { min-width: 112px; padding: 9px 12px; border: 2px solid #e8dfcb; border-radius: 13px; color: #615944; background: #fffdf7; font-weight: 800; }
+    .choice.selected { border-color: #7e9b62; color: #36583b; background: #edf4e4; box-shadow: 0 2px 0 #c9d9b9; }
+    .primary { min-width: 165px; padding: 11px 21px; border: 0; border-radius: 14px; color: #fffdf3; background: var(--green); box-shadow: 0 4px 0 var(--green-dark); font-size: 16px; font-weight: 850; transition: transform .1s, box-shadow .1s, background .1s; }
+    .primary:hover { background: #3d6042; }
+    .primary:active { transform: translateY(3px); box-shadow: 0 1px 0 var(--green-dark); }
+    .side { display: flex; flex-direction: column; gap: 12px; padding: 17px; border: 1px solid #e5dfc9; border-radius: 21px; background: var(--cream); box-shadow: 0 5px 0 #dcd4bf; }
+    .side h2 { margin: 0; font-size: 16px; }
+    .side p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.7; }
+    .keys { display: flex; gap: 8px; margin: 1px 0; }
+    .key { min-width: 38px; padding: 6px 7px; border: 1px solid #ded5c0; border-radius: 9px; background: #f8f2e4; box-shadow: 0 2px 0 #e0d6c0; color: #5b513e; font-size: 12px; font-weight: 800; text-align: center; }
+    .chase-box { padding: 10px 11px; border-radius: 13px; background: #f5efdf; }
+    .chase-label { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 7px; font-size: 11px; font-weight: 800; }
+    .meter { height: 11px; overflow: hidden; border: 2px solid #e1d6bd; border-radius: 99px; background: #fffdf6; }
+    .meter-fill { width: 100%; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #74a35e, #d9b641); transition: width .15s linear; }
+    .meter-fill.close { background: linear-gradient(90deg, #e3a540, #cf5b45); }
+    .pause { width: 100%; padding: 9px; border: 1px solid #dfd5be; border-radius: 12px; color: #5d533f; background: #f8f2e4; font-weight: 800; }
+    .pause:disabled { opacity: .45; cursor: default; }
+    .tip { margin-top: auto !important; font-size: 11px !important; }
+    .mobile-controls { display: none; grid-template-columns: 1fr 1fr; gap: 12px; margin: 16px 2px 0; }
+    .mobile-controls button { min-height: 54px; border: 1px solid #ded4bc; border-radius: 16px; background: #fffaf0; box-shadow: 0 4px 0 #ddd2b9; color: #4f4938; font-size: 15px; font-weight: 850; touch-action: manipulation; }
+    .mobile-controls button:active { transform: translateY(3px); box-shadow: 0 1px 0 #ddd2b9; }
+    .mobile-controls .left-action { border-color: #d7bd91; background: #fff4df; }
+    .mobile-controls .right-action { border-color: #c3d0a8; background: #f2f5e5; }
+    .footer { margin: 16px 4px 0; color: #8a856f; font-size: 12px; text-align: center; }
+    @media (max-width: 700px) {
+      body { padding: 16px 12px 24px; align-items: start; }
+      .topbar { align-items: center; margin-bottom: 12px; }
+      .brand { gap: 9px; } .brand-icon { width: 43px; height: 43px; border-radius: 14px; font-size: 25px; }
+      .subtitle { font-size: 11px; }
+      .stats { gap: 6px; } .stat { min-width: 62px; padding: 7px 8px; border-radius: 12px; }
+      .stat-value { font-size: 19px; }
+      .layout { grid-template-columns: 1fr; gap: 12px; }
+      .scene-wrap { border-width: 6px; border-radius: 19px; }
+      .side { display: grid; grid-template-columns: 1fr 1fr; gap: 9px 12px; padding: 12px 14px; border-radius: 17px; }
+      .side h2 { align-self: center; } .chase-box { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
+      .keys { grid-column: 1; } .pause { grid-column: 1; } .tip { display: none; }
+      .mobile-controls { display: grid; }
+    }
+    @media (max-width: 390px) { .subtitle { display: none; } .stat { min-width: 55px; } .dialog { padding: 19px 15px; } }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+  </style>
+</head>
+<body>
+  <main class="game">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">🪓</div>
+        <div><h1>熊大熊二砍树大作战</h1><p class="subtitle">砍下一根木头，躲开树枝，别让光头强追上！</p></div>
+      </div>
+      <div class="stats" aria-label="游戏分数">
+        <div class="stat"><span class="stat-label">砍树次数</span><span class="stat-value" id="score">0</span></div>
+        <div class="stat"><span class="stat-label">最高纪录</span><span class="stat-value" id="best">0</span></div>
+      </div>
+    </header>
+
+    <section class="layout" aria-label="砍树游戏">
+      <div class="scene-wrap">
+        <canvas id="scene" width="720" height="450" aria-label="熊大熊二在森林里砍树，光头强在后面追"></canvas>
+        <div class="overlay" id="overlay">
+          <div class="dialog">
+            <div class="dialog-emoji" id="dialog-emoji">🐻 🪓</div>
+            <h2 id="dialog-title">快来帮小熊砍树！</h2>
+            <p id="dialog-copy">选择熊大或熊二。看清树枝在哪边，按另一边砍树；砍得越快，离光头强越远！</p>
+            <div class="choice-label">选择今天出发的小熊</div>
+            <div class="choices">
+              <button class="choice selected" data-bear="熊大">🐻 熊大</button>
+              <button class="choice" data-bear="熊二">🐻 熊二</button>
+            </div>
+            <button class="primary" id="start">开始砍树</button>
+          </div>
+        </div>
+      </div>
+      <aside class="side">
+        <h2>怎么砍树</h2>
+        <p>树枝伸到哪一边，就从另一边砍。撞上树枝就会被砸晕！</p>
+        <div class="keys"><span class="key">← 左边</span><span class="key">右边 →</span></div>
+        <div class="chase-box">
+          <div class="chase-label"><span>🏃 光头强追赶距离</span><span id="distance-label">安全</span></div>
+          <div class="meter"><div class="meter-fill" id="meter-fill"></div></div>
+        </div>
+        <button class="pause" id="pause" disabled>Ⅱ　暂停</button>
+        <p class="tip">键盘也可用 A / D。按空格键暂停。离光头强越近，追赶条越短。</p>
+      </aside>
+    </section>
+
+    <div class="mobile-controls" aria-label="手机砍树控制">
+      <button class="left-action" data-side="left">← 左边砍</button>
+      <button class="right-action" data-side="right">右边砍 →</button>
+    </div>
+    <p class="footer">和熊大熊二一起，快快砍树、灵活躲枝！🌲</p>
+  </main>
+
+  <script>
+    (() => {
+      const canvas = document.getElementById('scene');
+      const ctx = canvas.getContext('2d');
+      const overlay = document.getElementById('overlay');
+      const title = document.getElementById('dialog-title');
+      const copy = document.getElementById('dialog-copy');
+      const dialogEmoji = document.getElementById('dialog-emoji');
+      const startButton = document.getElementById('start');
+      const pauseButton = document.getElementById('pause');
+      const scoreEl = document.getElementById('score');
+      const bestEl = document.getElementById('best');
+      const meter = document.getElementById('meter-fill');
+      const distanceLabel = document.getElementById('distance-label');
+      const choices = [...document.querySelectorAll('[data-bear]')];
+      const leftButton = document.querySelector('[data-side="left"]');
+      const rightButton = document.querySelector('[data-side="right"]');
+      let player = '熊大';
+      let status = 'ready';
+      let score = 0;
+      let best = 0;
+      let distance = 100;
+      let branchSide = 'right';
+      let playerSide = 'left';
+      let lastTime = 0;
+      let actionLock = 0;
+      let dangerTime = 0;
+      let swingTime = 0;
+      let shakeTime = 0;
+      let reason = '';
+      let trees = 0;
+      const particles = [];
+
+      try { best = Number(localStorage.getItem('bear-chop-best')) || 0; } catch (_) { best = 0; }
+      bestEl.textContent = best;
+
+      function chooseBear(name) {
+        player = name;
+        choices.forEach(button => button.classList.toggle('selected', button.dataset.bear === name));
+        draw();
+      }
+
+      function startGame() {
+        score = 0;
+        distance = 100;
+        branchSide = Math.random() < .5 ? 'left' : 'right';
+        playerSide = 'left';
+        dangerTime = 0;
+        swingTime = 0;
+        shakeTime = 0;
+        actionLock = 0;
+        trees = 0;
+        particles.length = 0;
+        reason = '';
+        scoreEl.textContent = '0';
+        status = 'playing';
+        overlay.hidden = true;
+        pauseButton.disabled = false;
+        pauseButton.innerHTML = 'Ⅱ　暂停';
+        lastTime = 0;
+        updateMeter();
+        draw();
+      }
+
+      function endGame(message) {
+        if (status !== 'playing') return;
+        status = 'over';
+        reason = message;
+        pauseButton.disabled = true;
+        title.textContent = message;
+        copy.textContent = `这次砍了 ${score} 根树。选好小熊，再来一局试试吧！`;
+        dialogEmoji.textContent = message.includes('树枝') ? '🐻💫' : '🐻 🏃‍♂️';
+        document.querySelector('.choice-label').textContent = '换一只小熊再试试';
+        startButton.textContent = '再玩一次';
+        overlay.hidden = false;
+      }
+
+      function chop(side) {
+        if (status !== 'playing' || actionLock > 0) return;
+        actionLock = 145;
+        playerSide = side;
+        swingTime = 230;
+        if (side === branchSide) {
+          draw();
+          endGame('哎呀！被树枝砸到了');
+          return;
+        }
+        score++;
+        trees++;
+        scoreEl.textContent = score;
+        if (score > best) {
+          best = score;
+          bestEl.textContent = best;
+          try { localStorage.setItem('bear-chop-best', String(best)); } catch (_) { /* Storage is optional. */ }
+        }
+        distance = Math.min(100, distance + 8.5);
+        shakeTime = 190;
+        makeChips(side);
+        branchSide = Math.random() < .5 ? 'left' : 'right';
+        dangerTime = branchSide === playerSide ? 1 : 0;
+        updateMeter();
+      }
+
+      function makeChips(side) {
+        const originX = side === 'left' ? 315 : 405;
+        for (let i = 0; i < 7; i++) {
+          particles.push({ x: originX, y: 368, vx: (Math.random() - .5) * 180, vy: -35 - Math.random() * 125, life: 430 + Math.random() * 200 });
+        }
+      }
+
+      function updateMeter() {
+        meter.style.width = `${Math.max(0, distance)}%`;
+        meter.classList.toggle('close', distance < 38);
+        distanceLabel.textContent = distance > 68 ? '安全' : distance > 36 ? '快追上了' : '危险！';
+      }
+
+      function roundedRect(x, y, w, h, r) {
+        ctx.beginPath();
+        ctx.roundRect(x, y, w, h, r);
+      }
+
+      function drawBear(cx, bottom, name, active, side) {
+        const jacket = name === '熊大' ? '#bf493b' : '#4c82a1';
+        const headY = bottom - 78;
+        ctx.save();
+        if (!active) ctx.globalAlpha = .55;
+        // Boots and body.
+        ctx.fillStyle = '#483b2d';
+        roundedRect(cx - 24, bottom - 17, 20, 18, 7); ctx.fill();
+        roundedRect(cx + 4, bottom - 17, 20, 18, 7); ctx.fill();
+        ctx.fillStyle = jacket;
+        roundedRect(cx - 28, bottom - 59, 56, 49, 18); ctx.fill();
+        ctx.strokeStyle = '#493d30'; ctx.lineWidth = 3; ctx.stroke();
+        // Arms.
+        ctx.fillStyle = '#9c633d';
+        roundedRect(cx - 39, bottom - 54, 17, 34, 8); ctx.fill();
+        roundedRect(cx + 22, bottom - 54, 17, 34, 8); ctx.fill();
+        // Ears and head.
+        ctx.fillStyle = '#81502f';
+        ctx.beginPath(); ctx.arc(cx - 22, headY - 20, 12, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(cx + 22, headY - 20, 12, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#a66c43';
+        ctx.beginPath(); ctx.ellipse(cx, headY, 31, 29, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#493d30'; ctx.lineWidth = 3; ctx.stroke();
+        // Muzzle, nose and eyes.
+        ctx.fillStyle = '#eed6ae';
+        ctx.beginPath(); ctx.ellipse(cx, headY + 10, 18, 12, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#392d25';
+        ctx.beginPath(); ctx.ellipse(cx, headY + 5, 5.5, 4.3, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(cx - 11, headY - 7, 2.7, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(cx + 11, headY - 7, 2.7, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#68442f'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(cx, headY + 12, 5, .25, Math.PI - .25); ctx.stroke();
+        // Axe swings toward the trunk.
+        if (active && swingTime > 0 && status === 'playing') {
+          ctx.save();
+          ctx.translate(side === 'left' ? cx + 32 : cx - 32, bottom - 45);
+          const swing = (1 - swingTime / 230) * (side === 'left' ? 1 : -1);
+          ctx.rotate(swing * .95 + (side === 'left' ? -.55 : .55));
+          ctx.strokeStyle = '#755335'; ctx.lineWidth = 6; ctx.lineCap = 'round';
+          ctx.beginPath(); ctx.moveTo(0, 8); ctx.lineTo(side === 'left' ? 26 : -26, -35); ctx.stroke();
+          ctx.fillStyle = '#b9c5bf';
+          roundedRect(side === 'left' ? 17 : -34, -44, 20, 15, 5); ctx.fill();
+          ctx.restore();
+        }
+        ctx.fillStyle = active ? '#fff9e8' : '#f4efdf';
+        ctx.font = '800 13px ui-rounded, system-ui, sans-serif';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(name, cx, bottom + 10);
+        ctx.restore();
+      }
+
+      function drawStrong(cx, bottom) {
+        const top = bottom - 51;
+        ctx.save();
+        // Boots, pants, arms, shirt.
+        ctx.fillStyle = '#3c3932';
+        roundedRect(cx - 16, bottom - 18, 13, 18, 5); ctx.fill();
+        roundedRect(cx + 3, bottom - 18, 13, 18, 5); ctx.fill();
+        ctx.fillStyle = '#668149';
+        roundedRect(cx - 20, bottom - 45, 40, 31, 10); ctx.fill();
+        ctx.fillStyle = '#d5a06d';
+        ctx.beginPath(); ctx.arc(cx, top + 7, 16, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#4d4033'; ctx.lineWidth = 2; ctx.stroke();
+        // Cap, moustache and determined expression.
+        ctx.fillStyle = '#e0b841';
+        roundedRect(cx - 20, top - 8, 40, 11, 5); ctx.fill();
+        ctx.fillRect(cx - 12, top - 20, 24, 14);
+        ctx.fillStyle = '#3f332d';
+        ctx.beginPath(); ctx.ellipse(cx, top + 13, 9, 4, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#352d29';
+        ctx.beginPath(); ctx.arc(cx - 6, top + 5, 1.8, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.arc(cx + 6, top + 5, 1.8, 0, Math.PI * 2); ctx.fill();
+        // Axe carried behind him.
+        ctx.strokeStyle = '#725037'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(cx + 18, bottom - 26); ctx.lineTo(cx + 31, bottom - 66); ctx.stroke();
+        ctx.fillStyle = '#bdc9c2'; roundedRect(cx + 22, bottom - 69, 17, 11, 4); ctx.fill();
+        ctx.fillStyle = '#fff9e8'; ctx.font = '800 11px ui-rounded, system-ui, sans-serif';
+        ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('光头强', cx, bottom + 12);
+        ctx.restore();
+      }
+
+      function drawTree(offset) {
+        const x = 310 + offset;
+        const w = 100;
+        // Trunk.
+        const trunk = ctx.createLinearGradient(x, 0, x + w, 0);
+        trunk.addColorStop(0, '#815331'); trunk.addColorStop(.22, '#a67140');
+        trunk.addColorStop(.72, '#98643a'); trunk.addColorStop(1, '#75492c');
+        ctx.fillStyle = trunk;
+        roundedRect(x, 20, w, 408, 17); ctx.fill();
+        ctx.strokeStyle = '#68482f'; ctx.lineWidth = 4; ctx.stroke();
+        ctx.save(); ctx.globalAlpha = .22; ctx.strokeStyle = '#e5b16f'; ctx.lineWidth = 5;
+        for (let i = 0; i < 5; i++) {
+          ctx.beginPath(); ctx.moveTo(x + 15 + i * 17, 47); ctx.bezierCurveTo(x + 5 + i * 19, 155, x + 22 + i * 13, 270, x + 12 + i * 18, 390); ctx.stroke();
+        }
+        ctx.restore();
+        // Fresh cut marks at the base.
+        ctx.fillStyle = '#d8ad74';
+        ctx.beginPath(); ctx.ellipse(x + w / 2, 421, 52, 13, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#75502f'; ctx.lineWidth = 3; ctx.stroke();
+        ctx.beginPath(); ctx.ellipse(x + w / 2, 421, 31, 7, 0, 0, Math.PI * 2); ctx.stroke();
+        // Tree crown peeks over the top.
+        ctx.fillStyle = '#588252';
+        [[x + 7, 37, 50], [x + 53, 28, 56], [x + 93, 48, 43], [x + 32, 5, 43]].forEach(([cx, cy, r]) => {
+          ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+        });
+        // One prominent branch marks the dangerous side.
+        const by = 300;
+        ctx.strokeStyle = '#70472c'; ctx.lineWidth = 23; ctx.lineCap = 'round';
+        ctx.beginPath();
+        if (branchSide === 'left') {
+          ctx.moveTo(x + 15, by); ctx.quadraticCurveTo(x - 47, by + 4, 218 + offset, by - 5);
+          ctx.moveTo(x - 25, by - 1); ctx.quadraticCurveTo(x - 47, by - 35, 243 + offset, by - 57);
+        } else {
+          ctx.moveTo(x + w - 15, by); ctx.quadraticCurveTo(x + w + 47, by + 4, 502 + offset, by - 5);
+          ctx.moveTo(x + w + 25, by - 1); ctx.quadraticCurveTo(x + w + 47, by - 35, 477 + offset, by - 57);
+        }
+        ctx.stroke();
+        ctx.strokeStyle = '#9a6840'; ctx.lineWidth = 14; ctx.stroke();
+        ctx.lineCap = 'butt';
+      }
+
+      function draw() {
+        const w = canvas.width, h = canvas.height;
+        ctx.clearRect(0, 0, w, h);
+        // Sky and distant hills.
+        const sky = ctx.createLinearGradient(0, 0, 0, h);
+        sky.addColorStop(0, '#bfe0d0'); sky.addColorStop(.66, '#d9e9c3'); sky.addColorStop(1, '#b6ce91');
+        ctx.fillStyle = sky; ctx.fillRect(0, 0, w, h);
+        ctx.fillStyle = '#91b887';
+        ctx.beginPath(); ctx.moveTo(0, 220); ctx.quadraticCurveTo(110, 108, 250, 216); ctx.quadraticCurveTo(370, 118, 510, 213); ctx.quadraticCurveTo(610, 125, 720, 217); ctx.lineTo(720, 450); ctx.lineTo(0, 450); ctx.fill();
+        ctx.fillStyle = '#a6c78f';
+        ctx.beginPath(); ctx.moveTo(0, 267); ctx.quadraticCurveTo(175, 183, 330, 269); ctx.quadraticCurveTo(510, 178, 720, 276); ctx.lineTo(720, 450); ctx.lineTo(0, 450); ctx.fill();
+        // Forest silhouettes.
+        for (let i = 0; i < 13; i++) {
+          const tx = (i * 79 + 16) % 720;
+          if (tx > 285 && tx < 435) continue;
+          ctx.fillStyle = i % 2 ? '#6c9969' : '#759f6c';
+          ctx.beginPath(); ctx.arc(tx, 205 + (i % 3) * 17, 38 + (i % 4) * 6, 0, Math.PI * 2); ctx.fill();
+        }
+        // Ground and trail behind the tree.
+        ctx.fillStyle = '#83a86a'; ctx.fillRect(0, 382, w, 68);
+        ctx.fillStyle = '#cbb98a';
+        ctx.beginPath(); ctx.moveTo(0, 405); ctx.quadraticCurveTo(190, 378, 360, 407); ctx.quadraticCurveTo(535, 432, 720, 399); ctx.lineTo(720, 450); ctx.lineTo(0, 450); ctx.fill();
+        ctx.fillStyle = '#b6a174';
+        for (let i = 0; i < 20; i++) { ctx.beginPath(); ctx.ellipse((i * 83 + 23) % 720, 425 + (i % 3) * 8, 3, 1.5, 0, 0, Math.PI * 2); ctx.fill(); }
+
+        const treeOffset = shakeTime > 0 ? Math.sin(shakeTime * .09) * 5 : 0;
+        drawTree(treeOffset);
+        // The chaser approaches along the forest path.
+        const strongX = 54 + (100 - distance) * 1.22;
+        drawStrong(strongX, 393);
+        const bearX = playerSide === 'left' ? 250 : 470;
+        drawBear(bearX, 392, player, true, playerSide);
+        // Dangerous branch is drawn in front so its collision side reads clearly.
+        if (branchSide === playerSide && status === 'playing') {
+          ctx.fillStyle = '#c64e3e'; ctx.globalAlpha = .85;
+          roundedRect(playerSide === 'left' ? 115 : 495, 274, 60, 27, 12); ctx.fill();
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = '#fff8e9'; ctx.font = '800 13px ui-rounded, system-ui, sans-serif';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.fillText('快躲开！', playerSide === 'left' ? 145 : 525, 287);
+        }
+        // Floating wood chips.
+        for (const p of particles) {
+          ctx.globalAlpha = Math.max(0, p.life / 630);
+          ctx.fillStyle = '#e9bd78';
+          roundedRect(p.x, p.y, 8, 5, 2); ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+        if (status === 'paused') {
+          ctx.fillStyle = '#26372c75'; ctx.fillRect(0, 0, w, h);
+          ctx.fillStyle = '#fff9e8'; ctx.font = '800 32px ui-rounded, system-ui, sans-serif';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText('暂停中', 360, 212);
+          ctx.font = '16px ui-rounded, system-ui, sans-serif'; ctx.fillText('按空格键或按钮继续', 360, 247);
+        }
+      }
+
+      function togglePause() {
+        if (status === 'playing') {
+          status = 'paused'; pauseButton.innerHTML = '▶　继续'; draw();
+        } else if (status === 'paused') {
+          status = 'playing'; pauseButton.innerHTML = 'Ⅱ　暂停'; lastTime = 0;
+        }
+      }
+
+      function frame(time) {
+        requestAnimationFrame(frame);
+        if (!lastTime) lastTime = time;
+        let dt = Math.min(time - lastTime, 60);
+        lastTime = time;
+        if (status === 'playing') {
+          actionLock = Math.max(0, actionLock - dt);
+          swingTime = Math.max(0, swingTime - dt);
+          shakeTime = Math.max(0, shakeTime - dt);
+          if (branchSide === playerSide) {
+            dangerTime += dt;
+            if (dangerTime > 1050) endGame('糟了！树枝追着砸过来');
+          } else dangerTime = 0;
+          const drainRate = 3.1 + Math.min(score * .055, 5.2);
+          distance -= drainRate * dt / 1000;
+          if (distance <= 0) { distance = 0; updateMeter(); endGame('光头强追上来啦！'); }
+          else updateMeter();
+          for (let i = particles.length - 1; i >= 0; i--) {
+            const p = particles[i]; p.x += p.vx * dt / 1000; p.y += p.vy * dt / 1000; p.vy += 310 * dt / 1000; p.life -= dt;
+            if (p.life <= 0) particles.splice(i, 1);
+          }
+          draw();
+        } else if (status === 'ready' || status === 'over') {
+          // Keep the chaser and forest alive behind the opening card.
+          draw();
+        }
+      }
+
+      choices.forEach(button => button.addEventListener('click', () => chooseBear(button.dataset.bear)));
+      startButton.addEventListener('click', startGame);
+      pauseButton.addEventListener('click', togglePause);
+      leftButton.addEventListener('pointerdown', event => { event.preventDefault(); chop('left'); });
+      rightButton.addEventListener('pointerdown', event => { event.preventDefault(); chop('right'); });
+      document.addEventListener('keydown', event => {
+        const key = event.key.toLowerCase();
+        if (key === 'arrowleft' || key === 'a') { event.preventDefault(); chop('left'); }
+        else if (key === 'arrowright' || key === 'd') { event.preventDefault(); chop('right'); }
+        else if (event.code === 'Space') {
+          event.preventDefault();
+          if (status === 'ready' || status === 'over') startGame();
+          else togglePause();
+        }
+      });
+      canvas.addEventListener('pointerdown', event => {
+        if (status !== 'playing') return;
+        const rect = canvas.getBoundingClientRect();
+        chop((event.clientX - rect.left) / rect.width < .5 ? 'left' : 'right');
+      });
+
+      updateMeter();
+      draw();
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>
