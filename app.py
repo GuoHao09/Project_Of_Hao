@@ -1,4 +1,4 @@
-"""Interactive GUI tool for GoPro Linear chute video perspective rectification (PIVlab ready)."""
+"""Interactive GUI tool for single & multi-plane GoPro Linear chute video rectification (PIVlab ready)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import os
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Optional
 
 import cv2
@@ -18,13 +18,19 @@ from PIL import Image, ImageDraw, ImageTk
 from rectifier_core import (
     IMAGE_FORMATS,
     INTERPOLATION_MODES,
+    REGION_PALETTE,
+    STITCH_ALIGNMENTS,
+    STITCH_DIRECTIONS,
     VIDEO_CODECS,
-    RectificationConfig,
+    MultiPlaneConfig,
+    PlaneRegionConfig,
     VideoInfo,
+    compose_stitched_frame,
     compute_output_geometry,
+    compute_stitched_layout,
     estimate_export_sizes_gb,
     estimate_native_density,
-    export_rectified,
+    export_multi_plane,
     order_points_clockwise,
     probe_video,
     read_video_frame,
@@ -51,7 +57,7 @@ def _enable_windows_dpi_awareness() -> None:
 class ScrollableFrame(ttk.Frame):
     """Vertical scrollable container for the right-side control panel."""
 
-    def __init__(self, parent, width: int = 390, **kwargs):
+    def __init__(self, parent, width: int = 420, **kwargs):
         super().__init__(parent, **kwargs)
         self.canvas = tk.Canvas(self, width=width, highlightthickness=0, borderwidth=0)
         self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
@@ -85,24 +91,34 @@ class ScrollableFrame(ttk.Frame):
 
 
 class ImageViewport(tk.Canvas):
-    """Zoomable, pannable image canvas with optional 4-point quad editor and magnifier."""
+    """Zoomable, pannable image canvas with multi-region 4-point quad editor and magnifier."""
 
     def __init__(
         self,
         parent,
         interactive_points: bool = False,
         on_points_changed=None,
+        empty_hint: str = "",
         **kwargs,
     ):
         super().__init__(parent, bg="#1e1e1e", highlightthickness=0, **kwargs)
         self.interactive_points = interactive_points
         self.on_points_changed = on_points_changed
+        self.empty_hint = empty_hint
 
         self.frame_rgb: Optional[np.ndarray] = None
+        # Multi-region overlay state for source canvas
+        self.all_regions: list[dict] = []  # [{"name": str, "points": [[x,y],...], "color": str, "enabled": bool}]
+        self.active_region_idx: int = 0
         self.points: list[list[float]] = []
+
         self.show_grid: bool = True
         self.show_magnifier: bool = interactive_points
+
+        # Preview overlay metadata
         self.preview_inner_quad: Optional[np.ndarray] = None
+        self.seam_lines: list[tuple[str, float]] = []  # [("vertical"|"horizontal", coord_px)]
+        self.region_boxes: list[tuple[str, int, int, int, int, str]] = []  # (name, x, y, w, h, color)
 
         self.scale: float = 1.0
         self.offset_x: float = 0.0
@@ -131,7 +147,6 @@ class ImageViewport(tk.Canvas):
             self.bind("<Motion>", self._on_mouse_move)
             self.bind("<Leave>", self._on_mouse_leave)
         else:
-            # In preview mode, left-drag also pans for convenience
             self.bind("<ButtonPress-1>", self._on_pan_start)
             self.bind("<B1-Motion>", self._on_pan_move)
             self.bind("<ButtonRelease-1>", self._on_pan_end)
@@ -146,8 +161,19 @@ class ImageViewport(tk.Canvas):
         else:
             self.redraw()
 
+    def set_regions_state(self, regions_data: list[dict], active_idx: int) -> None:
+        self.all_regions = regions_data
+        self.active_region_idx = max(0, min(active_idx, max(0, len(regions_data) - 1)))
+        if regions_data:
+            self.points = [[float(p[0]), float(p[1])] for p in regions_data[self.active_region_idx]["points"]]
+        else:
+            self.points = []
+        self.redraw()
+
     def set_points(self, points: list[list[float]]) -> None:
         self.points = [[float(p[0]), float(p[1])] for p in points]
+        if 0 <= self.active_region_idx < len(self.all_regions):
+            self.all_regions[self.active_region_idx]["points"] = self.points
         self.redraw()
 
     def fit_to_view(self) -> None:
@@ -219,6 +245,21 @@ class ImageViewport(tk.Canvas):
                 best_idx = idx
         return best_idx
 
+    def _snap_to_other_region_point(self, cx: float, cy: float, ix: float, iy: float, radius: float = 8.0) -> tuple[float, float]:
+        """Magnetically snap within a small screen radius to another region's anchor point (useful on shared crease)."""
+        best_xy = (ix, iy)
+        best_d = radius
+        for r_idx, reg in enumerate(self.all_regions):
+            if r_idx == self.active_region_idx or not reg.get("enabled", True):
+                continue
+            for px, py in reg.get("points", []):
+                sx, sy = self.img_to_canvas(px, py)
+                d = ((sx - cx) ** 2 + (sy - cy) ** 2) ** 0.5
+                if d <= best_d:
+                    best_d = d
+                    best_xy = (float(px), float(py))
+        return best_xy
+
     def _clamp_img_xy(self, x: float, y: float) -> tuple[float, float]:
         if self.frame_rgb is None:
             return x, y
@@ -238,8 +279,11 @@ class ImageViewport(tk.Canvas):
             ix, iy = self.canvas_to_img(event.x, event.y)
             ih, iw = self.frame_rgb.shape[:2]
             if 0 <= ix <= iw and 0 <= iy <= ih:
+                ix, iy = self._snap_to_other_region_point(event.x, event.y, ix, iy)
                 ix, iy = self._clamp_img_xy(ix, iy)
                 self.points.append([round(ix, 2), round(iy, 2)])
+                if 0 <= self.active_region_idx < len(self.all_regions):
+                    self.all_regions[self.active_region_idx]["points"] = self.points
                 self._drag_pt_idx = len(self.points) - 1
                 self._hover_img_xy = (ix, iy)
                 self._notify_points()
@@ -249,8 +293,13 @@ class ImageViewport(tk.Canvas):
         if self._drag_pt_idx is None or self.frame_rgb is None:
             return
         ix, iy = self.canvas_to_img(event.x, event.y)
+        # Hold Shift to bypass magnetic snap
+        if not (event.state & 0x0001):
+            ix, iy = self._snap_to_other_region_point(event.x, event.y, ix, iy)
         ix, iy = self._clamp_img_xy(ix, iy)
         self.points[self._drag_pt_idx] = [round(ix, 2), round(iy, 2)]
+        if 0 <= self.active_region_idx < len(self.all_regions):
+            self.all_regions[self.active_region_idx]["points"] = self.points
         self._hover_img_xy = (ix, iy)
         self._notify_points()
         self.redraw()
@@ -287,13 +336,13 @@ class ImageViewport(tk.Canvas):
         if self.frame_rgb is None:
             cw = max(self.winfo_width(), 400)
             ch = max(self.winfo_height(), 300)
-            msg = (
+            msg = self.empty_hint or (
                 "点击右侧「打开视频文件」加载斜槽视频\n\n"
                 "操作提示：\n"
-                "• 左键点击：依次放置 4 个锚点（左上→右上→右下→左下），可拖动微调\n"
-                "• 鼠标滚轮：缩放画面  |  右键拖动：平移画面"
+                "• 左键点击：为当前选中区域依次放置 4 个锚点（左上→右上→右下→左下），可拖动微调\n"
+                "• 滚轮缩放  |  右键拖动平移  |  多区域支持自动吸附相邻转折线端点（按住 Shift 取消吸附）"
                 if self.interactive_points
-                else "点击「刷新矫正预览」查看透视矫正后的矩形画面"
+                else "点击「刷新矫正预览」查看透视矫正效果"
             )
             self.create_text(
                 cw / 2, ch / 2, text=msg, fill="#bbbbbb", font=("Microsoft YaHei UI", 11), justify="center"
@@ -304,7 +353,6 @@ class ImageViewport(tk.Canvas):
         ch = max(1, self.winfo_height())
         ih, iw = self.frame_rgb.shape[:2]
 
-        # Crop only the visible image rectangle for crisp & fast rendering even at 15x zoom
         vx0 = max(0, int(np.floor((0 - self.offset_x) / self.scale)))
         vy0 = max(0, int(np.floor((0 - self.offset_y) / self.scale)))
         vx1 = min(iw, int(np.ceil((cw - self.offset_x) / self.scale)))
@@ -322,18 +370,57 @@ class ImageViewport(tk.Canvas):
             self.create_image(draw_x, draw_y, image=self._tk_img, anchor="nw")
 
         if self.interactive_points:
-            self._draw_quad_overlay()
+            self._draw_all_regions_overlay()
             if self.show_magnifier and self._hover_img_xy is not None:
                 self._draw_magnifier()
         else:
             self._draw_preview_overlay()
 
-    def _draw_quad_overlay(self) -> None:
+    def _draw_all_regions_overlay(self) -> None:
+        # 1. Draw inactive regions first (subtle dashed outline + centroid label)
+        for r_idx, reg in enumerate(self.all_regions):
+            if r_idx == self.active_region_idx or not reg.get("enabled", True):
+                continue
+            pts = reg.get("points", [])
+            if not pts:
+                continue
+            color = reg.get("color", "#aaaaaa")
+            c_pts = [self.img_to_canvas(p[0], p[1]) for p in pts]
+            n = len(c_pts)
+            for i in range(n - 1):
+                self.create_line(
+                    c_pts[i][0], c_pts[i][1], c_pts[i + 1][0], c_pts[i + 1][1],
+                    fill=color, width=2, dash=(6, 4),
+                )
+            if n == 4:
+                self.create_line(
+                    c_pts[3][0], c_pts[3][1], c_pts[0][0], c_pts[0][1],
+                    fill=color, width=2, dash=(6, 4),
+                )
+            for sx, sy in c_pts:
+                self.create_oval(sx - 4, sy - 4, sx + 4, sy + 4, outline="#ffffff", width=1, fill=color)
+            cx = sum(p[0] for p in c_pts) / n
+            cy = sum(p[1] for p in c_pts) / n
+            label = reg.get("name", f"区域{r_idx + 1}")
+            self.create_text(cx + 1, cy + 1, text=label, fill="#000000", font=("Microsoft YaHei UI", 10, "bold"))
+            self.create_text(cx, cy, text=label, fill=color, font=("Microsoft YaHei UI", 10, "bold"))
+
+        # 2. Draw active region on top (solid outline + perspective grid + interactive handles)
         n = len(self.points)
         if n == 0:
             return
 
-        # Draw projected perspective grid if 4 valid points exist
+        active_color = (
+            self.all_regions[self.active_region_idx].get("color", "#00ff88")
+            if 0 <= self.active_region_idx < len(self.all_regions)
+            else "#00ff88"
+        )
+        active_name = (
+            self.all_regions[self.active_region_idx].get("name", "")
+            if 0 <= self.active_region_idx < len(self.all_regions)
+            else ""
+        )
+
         if n == 4 and self.show_grid:
             valid, _ = validate_quad(self.points)
             if valid:
@@ -343,35 +430,40 @@ class ImageViewport(tk.Canvas):
                 steps = 6
                 for i in range(1, steps):
                     t = i / steps
-                    # Horizontal grid line
                     p_a = cv2.perspectiveTransform(np.array([[[0.0, t]]], dtype=np.float32), H_inv)[0, 0]
                     p_b = cv2.perspectiveTransform(np.array([[[1.0, t]]], dtype=np.float32), H_inv)[0, 0]
                     ax, ay = self.img_to_canvas(p_a[0], p_a[1])
                     bx, by = self.img_to_canvas(p_b[0], p_b[1])
                     self.create_line(ax, ay, bx, by, fill="#00e5ff", width=1, dash=(4, 4))
-                    # Vertical grid line
                     p_c = cv2.perspectiveTransform(np.array([[[t, 0.0]]], dtype=np.float32), H_inv)[0, 0]
                     p_d = cv2.perspectiveTransform(np.array([[[t, 1.0]]], dtype=np.float32), H_inv)[0, 0]
                     cx, cy = self.img_to_canvas(p_c[0], p_c[1])
                     dx, dy = self.img_to_canvas(p_d[0], p_d[1])
                     self.create_line(cx, cy, dx, dy, fill="#00e5ff", width=1, dash=(4, 4))
 
-        # Draw polygon edges
         canvas_pts = [self.img_to_canvas(p[0], p[1]) for p in self.points]
         for i in range(n - 1):
             self.create_line(
                 canvas_pts[i][0], canvas_pts[i][1],
                 canvas_pts[i + 1][0], canvas_pts[i + 1][1],
-                fill="#00ff88", width=2,
+                fill=active_color, width=2,
             )
         if n == 4:
             self.create_line(
                 canvas_pts[3][0], canvas_pts[3][1],
                 canvas_pts[0][0], canvas_pts[0][1],
-                fill="#00ff88", width=2,
+                fill=active_color, width=2,
             )
+            if active_name and len(self.all_regions) > 1:
+                cx = sum(p[0] for p in canvas_pts) / 4.0
+                cy = sum(p[1] for p in canvas_pts) / 4.0
+                self.create_text(
+                    cx + 1, cy + 1, text=f"★ {active_name}", fill="#000000", font=("Microsoft YaHei UI", 10, "bold")
+                )
+                self.create_text(
+                    cx, cy, text=f"★ {active_name}", fill=active_color, font=("Microsoft YaHei UI", 10, "bold")
+                )
 
-        # Draw anchor markers
         for idx, (sx, sy) in enumerate(canvas_pts):
             color = POINT_COLORS[idx % len(POINT_COLORS)]
             r = 7
@@ -380,7 +472,7 @@ class ImageViewport(tk.Canvas):
             self.create_line(sx + 4, sy, sx + 12, sy, fill="#ffffff", width=1)
             self.create_line(sx, sy - 12, sx, sy - 4, fill="#ffffff", width=1)
             self.create_line(sx, sy + 4, sx, sy + 12, fill="#ffffff", width=1)
-            tag = f"P{idx + 1}"
+            tag = f"R{self.active_region_idx + 1}-P{idx + 1}" if len(self.all_regions) > 1 else f"P{idx + 1}"
             self.create_text(
                 sx + 13, sy - 12, text=tag, fill="#000000", font=("Microsoft YaHei UI", 10, "bold"), anchor="w"
             )
@@ -403,12 +495,42 @@ class ImageViewport(tk.Canvas):
                 gx0, gy0 = self.img_to_canvas(0, y)
                 gx1, gy1 = self.img_to_canvas(iw, y)
                 self.create_line(gx0, gy0, gx1, gy1, fill="#00e5ff", width=1, dash=(3, 5))
+
         if self.preview_inner_quad is not None:
             pts = [self.img_to_canvas(p[0], p[1]) for p in self.preview_inner_quad]
             for i in range(4):
                 p0 = pts[i]
                 p1 = pts[(i + 1) % 4]
                 self.create_line(p0[0], p0[1], p1[0], p1[1], fill="#52c41a", width=2, dash=(6, 4))
+
+        for name, rx, ry, rw, rh, color in self.region_boxes:
+            x0, y0 = self.img_to_canvas(rx, ry)
+            x1, y1 = self.img_to_canvas(rx + rw, ry + rh)
+            self.create_rectangle(x0, y0, x1, y1, outline=color, width=2, dash=(5, 4))
+            self.create_text(
+                x0 + 8, y0 + 14, text=name, fill="#000000", font=("Microsoft YaHei UI", 10, "bold"), anchor="w"
+            )
+            self.create_text(
+                x0 + 7, y0 + 13, text=name, fill=color, font=("Microsoft YaHei UI", 10, "bold"), anchor="w"
+            )
+
+        for orient, coord in self.seam_lines:
+            if orient == "vertical":
+                x0, y0 = self.img_to_canvas(coord, 0)
+                x1, y1 = self.img_to_canvas(coord, ih)
+                self.create_line(x0, y0, x1, y1, fill="#ff4d4f", width=2, dash=(8, 4))
+                self.create_text(
+                    x0 + 6, y0 + 28, text=f"转折拼接线 x={int(coord)}", fill="#ff4d4f",
+                    font=("Microsoft YaHei UI", 9, "bold"), anchor="w"
+                )
+            else:
+                x0, y0 = self.img_to_canvas(0, coord)
+                x1, y1 = self.img_to_canvas(iw, coord)
+                self.create_line(x0, y0, x1, y1, fill="#ff4d4f", width=2, dash=(8, 4))
+                self.create_text(
+                    x0 + 10, y0 - 10, text=f"转折拼接线 y={int(coord)}", fill="#ff4d4f",
+                    font=("Microsoft YaHei UI", 9, "bold"), anchor="w"
+                )
 
     def _draw_magnifier(self) -> None:
         self.delete("loupe")
@@ -420,7 +542,7 @@ class ImageViewport(tk.Canvas):
 
         ix, iy = self._hover_img_xy
         ih, iw = self.frame_rgb.shape[:2]
-        half = 16  # 33x33 source pixel window zoomed ~5x -> 165x165 loupe
+        half = 16
         loupe_size = 165
 
         cx_int = int(round(ix))
@@ -461,13 +583,13 @@ class ImageViewport(tk.Canvas):
 
 
 class RectifierApp(tk.Tk):
-    """Main desktop GUI window."""
+    """Main desktop GUI window supporting single-plane and multi-plane/dual-region modes."""
 
     def __init__(self):
         super().__init__()
-        self.title("斜槽视频透视畸变矫正工具 (GoPro Linear → PIVlab 无损导出)")
-        self.geometry("1380x860")
-        self.minsize(1120, 720)
+        self.title("斜槽视频透视畸变矫正工具 (支持单平面 / 多平面双区域展开 · PIVlab 无损导出)")
+        self.geometry("1440x900")
+        self.minsize(1160, 740)
 
         style = ttk.Style(self)
         for theme in ("vista", "clam", "default"):
@@ -485,22 +607,32 @@ class RectifierApp(tk.Tk):
         self.last_output_dir: Optional[str] = None
         self._updating_ui = False
 
+        # Multi-region model state (starts with 1 region; 1-click switch to dual-plane!)
+        self.regions: list[PlaneRegionConfig] = [PlaneRegionConfig(name="区域1_斜槽")]
+        self.active_region_idx: int = 0
+
         self._init_vars()
         self._build_layout()
+        self._load_active_region_into_ui()
+        self._refresh_region_tree()
+        self._sync_canvas_regions()
         self._update_mode_visibility()
         self._refresh_summary_labels()
 
     def _init_vars(self):
         self.var_video_path = tk.StringVar(value="未加载视频")
         self.var_video_meta = tk.StringVar(value="分辨率: --  |  帧率: --  |  总帧数: --")
-        self.var_frame_idx = tk.IntVar(value=0)
         self.var_frame_label = tk.StringVar(value="帧: 0 / 0")
         self.var_show_grid = tk.BooleanVar(value=True)
         self.var_show_loupe = tk.BooleanVar(value=True)
 
+        # Active region header & enable toggle
+        self.var_active_region_title = tk.StringVar(value="当前编辑: 区域1_斜槽")
+        self.var_active_region_enabled = tk.BooleanVar(value=True)
+
         self.pt_vars = [(tk.StringVar(value=""), tk.StringVar(value="")) for _ in range(4)]
 
-        # Geometry settings
+        # Active region geometry
         self.var_size_mode = tk.StringVar(value="physical")
         self.var_phys_w = tk.StringVar(value="200")
         self.var_phys_h = tk.StringVar(value="800")
@@ -520,28 +652,32 @@ class RectifierApp(tk.Tk):
         self.var_margin_l = tk.StringVar(value="0")
         self.var_margin_r = tk.StringVar(value="0")
 
+        # Global processing & frame range
         self.var_interp = tk.StringVar(value=INTERPOLATION_MODES["cubic"][0])
         self.var_grayscale = tk.BooleanVar(value=False)
-
-        # Frame range
         self.var_start_frame = tk.StringVar(value="0")
         self.var_end_frame = tk.StringVar(value="0")
         self.var_frame_step = tk.StringVar(value="1")
 
-        # Output
+        # Multi-plane & export settings
         self.var_out_dir = tk.StringVar(value="")
+        self.var_export_separate = tk.BooleanVar(value=True)
+        self.var_export_stitched = tk.BooleanVar(value=False)
+        self.var_stitch_dir = tk.StringVar(value=STITCH_DIRECTIONS["horizontal"])
+        self.var_stitch_align = tk.StringVar(value=STITCH_ALIGNMENTS["auto_seam"])
+
         self.var_export_images = tk.BooleanVar(value=True)
         self.var_img_fmt = tk.StringVar(value=IMAGE_FORMATS["tiff"][0])
         self.var_export_video = tk.BooleanVar(value=True)
         self.var_vid_codec = tk.StringVar(value=VIDEO_CODECS["raw_avi"][0])
 
-        # Status
-        self.var_geom_summary = tk.StringVar(value="输出尺寸: 等待选择 4 个锚点")
+        # Summaries & progress
+        self.var_geom_summary = tk.StringVar(value="当前区域输出: 等待选择 4 个锚点")
+        self.var_stitch_summary = tk.StringVar(value="")
         self.var_size_est = tk.StringVar(value="预估磁盘占用: --")
-        self.var_status = tk.StringVar(value="就绪。请先打开视频并选择 4 个锚点。")
+        self.var_status = tk.StringVar(value="就绪。请先打开视频并选择 4 个锚点（双坡度斜槽可点击“双平面预设”）。")
         self.var_progress = tk.DoubleVar(value=0.0)
 
-        # Auto-refresh summary when geometry/export vars change
         for v in (
             self.var_size_mode,
             self.var_phys_w,
@@ -562,12 +698,16 @@ class RectifierApp(tk.Tk):
             self.var_start_frame,
             self.var_end_frame,
             self.var_frame_step,
+            self.var_export_separate,
+            self.var_export_stitched,
+            self.var_stitch_dir,
+            self.var_stitch_align,
             self.var_export_images,
             self.var_img_fmt,
             self.var_export_video,
             self.var_vid_codec,
         ):
-            v.trace_add("write", lambda *_: self._refresh_summary_labels())
+            v.trace_add("write", lambda *_: self._on_any_param_changed())
 
     def _build_layout(self):
         main_pane = ttk.Panedwindow(self, orient="horizontal")
@@ -577,7 +717,6 @@ class RectifierApp(tk.Tk):
         left_frame = ttk.Frame(main_pane)
         main_pane.add(left_frame, weight=3)
 
-        # Top toolbar over canvas
         toolbar = ttk.Frame(left_frame)
         toolbar.pack(fill="x", pady=(0, 4))
         ttk.Button(toolbar, text="适应窗口", command=self._fit_current_view).pack(side="left", padx=2)
@@ -587,25 +726,36 @@ class RectifierApp(tk.Tk):
         ttk.Checkbutton(
             toolbar, text="选点放大镜", variable=self.var_show_loupe, command=self._toggle_overlay
         ).pack(side="left", padx=4)
-        ttk.Button(toolbar, text="刷新矫正预览", command=self._refresh_preview).pack(side="right", padx=2)
+        ttk.Button(toolbar, text="刷新当前区域预览", command=self._refresh_region_preview).pack(side="right", padx=2)
+        ttk.Button(toolbar, text="刷新展开拼接预览", command=self._refresh_stitched_preview).pack(side="right", padx=2)
 
-        # Notebook with Source & Rectified Preview tabs
         self.notebook = ttk.Notebook(left_frame)
         self.notebook.pack(fill="both", expand=True)
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
         tab_src = ttk.Frame(self.notebook)
         tab_prev = ttk.Frame(self.notebook)
-        self.notebook.add(tab_src, text="  1. 原视频选点 (锚点标注)  ")
-        self.notebook.add(tab_prev, text="  2. 矫正矩形效果预览  ")
+        tab_stitch = ttk.Frame(self.notebook)
+        self.notebook.add(tab_src, text="  1. 原视频选点 (多区域标注)  ")
+        self.notebook.add(tab_prev, text="  2. 当前区域矫正预览  ")
+        self.notebook.add(tab_stitch, text="  3. 多区域展开拼接预览  ")
 
         self.src_canvas = ImageViewport(
             tab_src, interactive_points=True, on_points_changed=self._on_canvas_points_changed
         )
         self.src_canvas.pack(fill="both", expand=True)
 
-        self.prev_canvas = ImageViewport(tab_prev, interactive_points=False)
+        self.prev_canvas = ImageViewport(
+            tab_prev, interactive_points=False, empty_hint="点击「刷新当前区域预览」查看当前选中区域的矩形矫正效果"
+        )
         self.prev_canvas.pack(fill="both", expand=True)
+
+        self.stitch_canvas = ImageViewport(
+            tab_stitch,
+            interactive_points=False,
+            empty_hint="启用至少 2 个区域并完成标定后，点击「刷新展开拼接预览」查看多平面展开拼接全景",
+        )
+        self.stitch_canvas.pack(fill="both", expand=True)
 
         # Bottom timeline scrubber
         timeline = ttk.Frame(left_frame)
@@ -621,7 +771,7 @@ class RectifierApp(tk.Tk):
         ttk.Button(timeline, text="设为结束帧", command=self._set_current_as_end).pack(side="left", padx=2)
 
         # ===== RIGHT PANEL: Controls =====
-        right_scroll = ScrollableFrame(main_pane, width=410)
+        right_scroll = ScrollableFrame(main_pane, width=445)
         main_pane.add(right_scroll, weight=1)
         ctrl = right_scroll.inner
 
@@ -636,9 +786,47 @@ class RectifierApp(tk.Tk):
         )
         ttk.Label(sec_vid, textvariable=self.var_video_meta, foreground="#555555").pack(anchor="w", pady=(5, 0))
 
-        # 2. 4 Anchor Points
-        sec_pts = ttk.LabelFrame(ctrl, text="2. 4 个锚点坐标 (左上→右上→右下→左下)", style="Section.TLabelframe", padding=8)
+        # 2. Multi-Plane Region Manager
+        sec_mgr = ttk.LabelFrame(ctrl, text="2. 区域管理 (单平面 / 双平面多区域)", style="Section.TLabelframe", padding=8)
+        sec_mgr.pack(fill="x", padx=4, pady=4)
+
+        cols = ("name", "status", "pts", "size")
+        self.region_tree = ttk.Treeview(sec_mgr, columns=cols, show="headings", height=3, selectmode="browse")
+        self.region_tree.heading("name", text="区域名称")
+        self.region_tree.heading("status", text="状态")
+        self.region_tree.heading("pts", text="锚点")
+        self.region_tree.heading("size", text="输出尺寸")
+        self.region_tree.column("name", width=135, anchor="w")
+        self.region_tree.column("status", width=55, anchor="center")
+        self.region_tree.column("pts", width=55, anchor="center")
+        self.region_tree.column("size", width=115, anchor="center")
+        self.region_tree.pack(fill="x")
+        self.region_tree.bind("<<TreeviewSelect>>", self._on_region_tree_select)
+
+        mgr_r1 = ttk.Frame(sec_mgr)
+        mgr_r1.pack(fill="x", pady=(6, 2))
+        ttk.Button(mgr_r1, text="双平面预设(斜槽+平板)", command=self._apply_dual_plane_preset).pack(side="left", padx=2)
+        ttk.Button(mgr_r1, text="+ 添加区域", command=self._add_region).pack(side="left", padx=2)
+        ttk.Button(mgr_r1, text="重命名", command=self._rename_active_region).pack(side="left", padx=2)
+        ttk.Button(mgr_r1, text="删除", command=self._delete_active_region).pack(side="left", padx=2)
+
+        mgr_r2 = ttk.Frame(sec_mgr)
+        mgr_r2.pack(fill="x", pady=(2, 0))
+        ttk.Checkbutton(
+            mgr_r2, text="启用当前区域", variable=self.var_active_region_enabled, command=self._toggle_active_enabled
+        ).pack(side="left", padx=2)
+        ttk.Button(mgr_r2, text="↑ 上移", width=6, command=lambda: self._move_active_region(-1)).pack(side="left", padx=4)
+        ttk.Button(mgr_r2, text="↓ 下移", width=6, command=lambda: self._move_active_region(1)).pack(side="left", padx=2)
+        ttk.Button(mgr_r2, text="保存配置", command=self._save_config).pack(side="right", padx=2)
+        ttk.Button(mgr_r2, text="加载配置", command=self._load_config).pack(side="right", padx=2)
+
+        # 3. Active Region 4 Anchor Points
+        sec_pts = ttk.LabelFrame(ctrl, text="3. 当前区域锚点 (左上→右上→右下→左下)", style="Section.TLabelframe", padding=8)
         sec_pts.pack(fill="x", padx=4, pady=4)
+
+        ttk.Label(
+            sec_pts, textvariable=self.var_active_region_title, foreground="#0066cc", font=("Microsoft YaHei UI", 9, "bold")
+        ).pack(anchor="w", pady=(0, 4))
 
         pts_grid = ttk.Frame(sec_pts)
         pts_grid.pack(fill="x")
@@ -666,11 +854,12 @@ class RectifierApp(tk.Tk):
 
         row_pb2 = ttk.Frame(sec_pts)
         row_pb2.pack(fill="x", pady=(2, 0))
-        ttk.Button(row_pb2, text="保存标定配置 (JSON)", command=self._save_config).pack(side="left", padx=2)
-        ttk.Button(row_pb2, text="加载标定配置 (JSON)", command=self._load_config).pack(side="left", padx=2)
+        ttk.Button(
+            row_pb2, text="承接上一区域转折线 (自动填 P1/P4)", command=self._inherit_prev_seam_points
+        ).pack(side="left", padx=2)
 
-        # 3. Target Rectangle Proportion & Resolution
-        sec_geo = ttk.LabelFrame(ctrl, text="3. 矫正后矩形比例与分辨率", style="Section.TLabelframe", padding=8)
+        # 4. Active Region Target Rectangle Proportion & Resolution
+        sec_geo = ttk.LabelFrame(ctrl, text="4. 当前区域矩形比例与分辨率", style="Section.TLabelframe", padding=8)
         sec_geo.pack(fill="x", padx=4, pady=4)
 
         mode_row = ttk.Frame(sec_geo)
@@ -702,6 +891,10 @@ class RectifierApp(tk.Tk):
             self.frm_physical, text="自动匹配原图密度", command=self._auto_match_density
         ).grid(row=1, column=3, columnspan=2, sticky="e", padx=2)
 
+        ttk.Button(
+            self.frm_physical, text="同步当前像素密度到全部区域 (多平面必用)", command=self._sync_density_all_regions
+        ).grid(row=2, column=0, columnspan=5, sticky="we", pady=(2, 0))
+
         # Subframe: Custom Ratio
         self.frm_ratio = ttk.Frame(sec_geo)
         ttk.Label(self.frm_ratio, text="目标比例 宽:高 =").grid(row=0, column=0, sticky="w", pady=2)
@@ -723,7 +916,6 @@ class RectifierApp(tk.Tk):
         ttk.Label(self.frm_pixels, text="矩形高 (px):").grid(row=0, column=2, sticky="w", padx=(6, 0))
         ttk.Entry(self.frm_pixels, textvariable=self.var_px_h, width=10).grid(row=0, column=3, padx=4)
 
-        # Margin & Interpolation
         margin_row = ttk.Frame(sec_geo)
         margin_row.pack(fill="x", pady=(6, 2))
         ttk.Label(margin_row, text="外扩边距(%):").pack(side="left")
@@ -751,8 +943,8 @@ class RectifierApp(tk.Tk):
             sec_geo, textvariable=self.var_geom_summary, foreground="#0066cc", font=("Microsoft YaHei UI", 9, "bold")
         ).pack(anchor="w", pady=(6, 0))
 
-        # 4. Frame Range & Color
-        sec_rng = ttk.LabelFrame(ctrl, text="4. 帧范围与色彩", style="Section.TLabelframe", padding=8)
+        # 5. Frame Range & Color
+        sec_rng = ttk.LabelFrame(ctrl, text="5. 帧范围与色彩", style="Section.TLabelframe", padding=8)
         sec_rng.pack(fill="x", padx=4, pady=4)
         rng_row = ttk.Frame(sec_rng)
         rng_row.pack(fill="x")
@@ -769,8 +961,8 @@ class RectifierApp(tk.Tk):
             variable=self.var_grayscale,
         ).pack(anchor="w", pady=(6, 0))
 
-        # 5. Export Settings
-        sec_exp = ttk.LabelFrame(ctrl, text="5. 无损导出设置 (可同时输出图片与视频)", style="Section.TLabelframe", padding=8)
+        # 6. Export Settings (including Multi-Plane options)
+        sec_exp = ttk.LabelFrame(ctrl, text="6. 无损导出设置 (支持多平面独立 + 展开拼接)", style="Section.TLabelframe", padding=8)
         sec_exp.pack(fill="x", padx=4, pady=4)
 
         out_row = ttk.Frame(sec_exp)
@@ -778,6 +970,49 @@ class RectifierApp(tk.Tk):
         ttk.Label(out_row, text="输出目录:").pack(side="left")
         ttk.Entry(out_row, textvariable=self.var_out_dir).pack(side="left", fill="x", expand=True, padx=4)
         ttk.Button(out_row, text="浏览...", width=7, command=self._choose_output_dir).pack(side="left")
+
+        # Multi-plane mode box
+        self.frm_multi_opts = ttk.Frame(sec_exp)
+        self.frm_multi_opts.pack(fill="x", pady=(0, 6))
+        ttk.Checkbutton(
+            self.frm_multi_opts,
+            text="方案 A：分别导出各独立区域 (PIVlab 定量最严谨)",
+            variable=self.var_export_separate,
+        ).pack(anchor="w")
+        ttk.Checkbutton(
+            self.frm_multi_opts,
+            text="方案 B：导出展开拼接全景 (含 PIVlab 掩膜与转折线坐标)",
+            variable=self.var_export_stitched,
+        ).pack(anchor="w", pady=(2, 2))
+
+        st_row1 = ttk.Frame(self.frm_multi_opts)
+        st_row1.pack(fill="x", padx=(20, 0), pady=2)
+        ttk.Label(st_row1, text="拼接方向:").pack(side="left")
+        ttk.Combobox(
+            st_row1,
+            textvariable=self.var_stitch_dir,
+            values=list(STITCH_DIRECTIONS.values()),
+            state="readonly",
+        ).pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+        st_row2 = ttk.Frame(self.frm_multi_opts)
+        st_row2.pack(fill="x", padx=(20, 0), pady=2)
+        ttk.Label(st_row2, text="接缝对齐:").pack(side="left")
+        ttk.Combobox(
+            st_row2,
+            textvariable=self.var_stitch_align,
+            values=list(STITCH_ALIGNMENTS.values()),
+            state="readonly",
+        ).pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+        ttk.Label(
+            self.frm_multi_opts,
+            textvariable=self.var_stitch_summary,
+            foreground="#00796b",
+            wraplength=390,
+        ).pack(anchor="w", padx=(20, 0), pady=(2, 0))
+
+        ttk.Separator(sec_exp, orient="horizontal").pack(fill="x", pady=4)
 
         ttk.Checkbutton(sec_exp, text="导出无损图片序列 (PIVlab 最稳定)", variable=self.var_export_images).pack(anchor="w")
         ttk.Combobox(
@@ -795,10 +1030,10 @@ class RectifierApp(tk.Tk):
             state="readonly",
         ).pack(fill="x", padx=(20, 0), pady=(2, 6))
 
-        ttk.Label(sec_exp, textvariable=self.var_size_est, foreground="#8c5400").pack(anchor="w")
+        ttk.Label(sec_exp, textvariable=self.var_size_est, foreground="#8c5400", wraplength=395).pack(anchor="w")
 
-        # 6. Actions & Progress
-        sec_run = ttk.LabelFrame(ctrl, text="6. 执行导出", style="Section.TLabelframe", padding=8)
+        # 7. Actions & Progress
+        sec_run = ttk.LabelFrame(ctrl, text="7. 执行导出", style="Section.TLabelframe", padding=8)
         sec_run.pack(fill="x", padx=4, pady=4)
 
         btn_row = ttk.Frame(sec_run)
@@ -814,36 +1049,315 @@ class RectifierApp(tk.Tk):
 
         self.progress_bar = ttk.Progressbar(sec_run, variable=self.var_progress, maximum=100.0)
         self.progress_bar.pack(fill="x", pady=(8, 4))
-        ttk.Label(sec_run, textvariable=self.var_status, wraplength=360).pack(anchor="w")
+        ttk.Label(sec_run, textvariable=self.var_status, wraplength=395).pack(anchor="w")
+
+    # ---------- Region Model <-> UI Sync ----------
+
+    def _active_region(self) -> PlaneRegionConfig:
+        self.active_region_idx = max(0, min(self.active_region_idx, len(self.regions) - 1))
+        return self.regions[self.active_region_idx]
+
+    def _save_ui_to_active_region(self) -> None:
+        if self._updating_ui or not self.regions:
+            return
+        reg = self._active_region()
+
+        def _f(var: tk.StringVar, default: float) -> float:
+            try:
+                return float(var.get().strip())
+            except ValueError:
+                return default
+
+        def _i(var: tk.StringVar, default: int) -> int:
+            try:
+                return int(round(float(var.get().strip())))
+            except ValueError:
+                return default
+
+        reg.enabled = self.var_active_region_enabled.get()
+        reg.size_mode = self.var_size_mode.get()
+        reg.physical_width = _f(self.var_phys_w, reg.physical_width)
+        reg.physical_height = _f(self.var_phys_h, reg.physical_height)
+        reg.physical_unit = self.var_phys_unit.get()
+        reg.pixels_per_unit = _f(self.var_px_per_unit, reg.pixels_per_unit)
+        reg.ratio_w = _f(self.var_ratio_w, reg.ratio_w)
+        reg.ratio_h = _f(self.var_ratio_h, reg.ratio_h)
+        reg.ratio_ref_axis = self.var_ratio_axis.get()
+        reg.ratio_ref_pixels = _i(self.var_ratio_px, reg.ratio_ref_pixels)
+        reg.pixel_width = _i(self.var_px_w, reg.pixel_width)
+        reg.pixel_height = _i(self.var_px_h, reg.pixel_height)
+        reg.margin_top_pct = max(0.0, _f(self.var_margin_t, reg.margin_top_pct))
+        reg.margin_bottom_pct = max(0.0, _f(self.var_margin_b, reg.margin_bottom_pct))
+        reg.margin_left_pct = max(0.0, _f(self.var_margin_l, reg.margin_left_pct))
+        reg.margin_right_pct = max(0.0, _f(self.var_margin_r, reg.margin_right_pct))
+
+    def _load_active_region_into_ui(self) -> None:
+        reg = self._active_region()
+        self._updating_ui = True
+        try:
+            self.var_active_region_title.set(f"当前编辑: [{self.active_region_idx + 1}] {reg.name}")
+            self.var_active_region_enabled.set(reg.enabled)
+            for i in range(4):
+                if i < len(reg.src_points):
+                    self.pt_vars[i][0].set(f"{reg.src_points[i][0]:.2f}")
+                    self.pt_vars[i][1].set(f"{reg.src_points[i][1]:.2f}")
+                else:
+                    self.pt_vars[i][0].set("")
+                    self.pt_vars[i][1].set("")
+            self.var_size_mode.set(reg.size_mode)
+            self.var_phys_w.set(str(reg.physical_width))
+            self.var_phys_h.set(str(reg.physical_height))
+            self.var_phys_unit.set(reg.physical_unit)
+            self.var_px_per_unit.set(str(reg.pixels_per_unit))
+            self.var_ratio_w.set(str(reg.ratio_w))
+            self.var_ratio_h.set(str(reg.ratio_h))
+            self.var_ratio_axis.set(reg.ratio_ref_axis)
+            self.var_ratio_px.set(str(reg.ratio_ref_pixels))
+            self.var_px_w.set(str(reg.pixel_width))
+            self.var_px_h.set(str(reg.pixel_height))
+            self.var_margin_t.set(str(reg.margin_top_pct))
+            self.var_margin_b.set(str(reg.margin_bottom_pct))
+            self.var_margin_l.set(str(reg.margin_left_pct))
+            self.var_margin_r.set(str(reg.margin_right_pct))
+        finally:
+            self._updating_ui = False
+        self._update_mode_visibility()
+        self._sync_canvas_regions()
+
+    def _sync_canvas_regions(self) -> None:
+        data = []
+        for idx, r in enumerate(self.regions):
+            data.append(
+                {
+                    "name": r.name,
+                    "points": [[float(p[0]), float(p[1])] for p in r.src_points],
+                    "color": REGION_PALETTE[idx % len(REGION_PALETTE)],
+                    "enabled": r.enabled,
+                }
+            )
+        self.src_canvas.set_regions_state(data, self.active_region_idx)
+
+    def _refresh_region_tree(self) -> None:
+        prev_updating = self._updating_ui
+        self._updating_ui = True
+        try:
+            for item in self.region_tree.get_children():
+                self.region_tree.delete(item)
+            for idx, r in enumerate(self.regions):
+                status_str = "✓ 启用" if r.enabled else "停用"
+                pts_str = f"{len(r.src_points)}/4"
+                try:
+                    g = compute_output_geometry(r, ensure_even_for_video=self.var_export_video.get())
+                    size_str = f"{g['out_w']}×{g['out_h']}"
+                except Exception:
+                    size_str = "--"
+                iid = str(idx)
+                self.region_tree.insert("", "end", iid=iid, values=(r.name, status_str, pts_str, size_str))
+            sel_iid = str(self.active_region_idx)
+            if self.region_tree.exists(sel_iid):
+                self.region_tree.selection_set(sel_iid)
+                self.region_tree.see(sel_iid)
+        finally:
+            self._updating_ui = prev_updating
+
+    def _on_region_tree_select(self, _event=None):
+        if self._updating_ui:
+            return
+        sel = self.region_tree.selection()
+        if not sel:
+            return
+        new_idx = int(sel[0])
+        if new_idx == self.active_region_idx:
+            return
+        self._save_ui_to_active_region()
+        self.active_region_idx = new_idx
+        self._load_active_region_into_ui()
+        self._refresh_summary_labels()
+
+    def _apply_dual_plane_preset(self):
+        self._save_ui_to_active_region()
+        base_unit = self.regions[0].physical_unit
+        base_dens = self.regions[0].pixels_per_unit
+        if len(self.regions) == 1:
+            self.regions[0].name = "区域1_斜槽"
+            self.regions[0].enabled = True
+            self.regions.append(
+                PlaneRegionConfig(
+                    name="区域2_堆积板",
+                    enabled=True,
+                    size_mode="physical",
+                    physical_width=500.0,
+                    physical_height=600.0,
+                    physical_unit=base_unit,
+                    pixels_per_unit=base_dens,
+                )
+            )
+            self.active_region_idx = 1 if len(self.regions[0].src_points) == 4 else 0
+        else:
+            self.regions[0].name = "区域1_斜槽"
+            self.regions[1].name = "区域2_堆积板"
+            self.regions[0].enabled = True
+            self.regions[1].enabled = True
+        self.var_export_separate.set(True)
+        self.var_export_stitched.set(True)
+        self._load_active_region_into_ui()
+        self._refresh_region_tree()
+        self._refresh_summary_labels()
+        self.var_status.set("已切换为双平面模式：请分别标定「区域1_斜槽」与「区域2_堆积板」的 4 个锚点，并统一像素密度。")
+
+    def _add_region(self):
+        self._save_ui_to_active_region()
+        cur = self._active_region()
+        new_idx = len(self.regions) + 1
+        default_name = "区域2_堆积板" if new_idx == 2 else f"区域{new_idx}"
+        self.regions.append(
+            PlaneRegionConfig(
+                name=default_name,
+                enabled=True,
+                size_mode=cur.size_mode,
+                physical_width=cur.physical_width,
+                physical_height=cur.physical_height,
+                physical_unit=cur.physical_unit,
+                pixels_per_unit=cur.pixels_per_unit,
+            )
+        )
+        self.active_region_idx = len(self.regions) - 1
+        self._load_active_region_into_ui()
+        self._refresh_region_tree()
+        self._refresh_summary_labels()
+
+    def _rename_active_region(self):
+        reg = self._active_region()
+        new_name = simpledialog.askstring("重命名区域", "输入新的区域名称：", initialvalue=reg.name, parent=self)
+        if new_name and new_name.strip():
+            reg.name = new_name.strip()
+            self.var_active_region_title.set(f"当前编辑: [{self.active_region_idx + 1}] {reg.name}")
+            self._refresh_region_tree()
+            self._sync_canvas_regions()
+
+    def _delete_active_region(self):
+        if len(self.regions) <= 1:
+            messagebox.showinfo("提示", "至少需保留 1 个区域。")
+            return
+        reg = self._active_region()
+        if not messagebox.askyesno("确认删除", f"确定删除区域「{reg.name}」吗？"):
+            return
+        self.regions.pop(self.active_region_idx)
+        self.active_region_idx = max(0, min(self.active_region_idx, len(self.regions) - 1))
+        self._load_active_region_into_ui()
+        self._refresh_region_tree()
+        self._refresh_summary_labels()
+
+    def _move_active_region(self, delta: int):
+        self._save_ui_to_active_region()
+        new_idx = self.active_region_idx + delta
+        if 0 <= new_idx < len(self.regions):
+            self.regions[self.active_region_idx], self.regions[new_idx] = (
+                self.regions[new_idx],
+                self.regions[self.active_region_idx],
+            )
+            self.active_region_idx = new_idx
+            self._load_active_region_into_ui()
+            self._refresh_region_tree()
+            self._refresh_summary_labels()
+
+    def _toggle_active_enabled(self):
+        self._active_region().enabled = self.var_active_region_enabled.get()
+        self._refresh_region_tree()
+        self._sync_canvas_regions()
+        self._refresh_summary_labels()
+
+    def _inherit_prev_seam_points(self):
+        """Pre-fill current region's shared seam vertices from the previous region for convenience."""
+        if self.active_region_idx == 0:
+            messagebox.showinfo("提示", "请先切换到第 2 个（或后续）区域后再使用此功能。")
+            return
+        prev_reg = self.regions[self.active_region_idx - 1]
+        if len(prev_reg.src_points) != 4:
+            messagebox.showinfo("提示", f"上一区域「{prev_reg.name}」尚未选满 4 个锚点。")
+            return
+        prev_pts = order_points_clockwise(prev_reg.src_points)
+        direction = self._key_from_value(STITCH_DIRECTIONS, self.var_stitch_dir.get(), "horizontal")
+        if direction == "horizontal":
+            # Left region's right edge (TR=1, BR=2) becomes right region's left edge (TL=0, BL=3)
+            # We place P1=prev TR, P2=offset right, P3=offset right, P4=prev BR
+            tr, br = prev_pts[1], prev_pts[2]
+            dx = max(80.0, abs(prev_pts[1][0] - prev_pts[0][0]) * 0.8)
+            iw = self.video_info.width - 1 if self.video_info else 1920
+            new_pts = [
+                [round(tr[0], 2), round(tr[1], 2)],
+                [round(min(iw, tr[0] + dx), 2), round(tr[1], 2)],
+                [round(min(iw, br[0] + dx), 2), round(br[1], 2)],
+                [round(br[0], 2), round(br[1], 2)],
+            ]
+        else:
+            bl, br = prev_pts[3], prev_pts[2]
+            dy = max(80.0, abs(prev_pts[3][1] - prev_pts[0][1]) * 0.8)
+            ih = self.video_info.height - 1 if self.video_info else 1080
+            new_pts = [
+                [round(bl[0], 2), round(bl[1], 2)],
+                [round(br[0], 2), round(br[1], 2)],
+                [round(br[0], 2), round(min(ih, br[1] + dy), 2)],
+                [round(bl[0], 2), round(min(ih, bl[1] + dy), 2)],
+            ]
+        self._active_region().src_points = new_pts
+        self._load_active_region_into_ui()
+        self._refresh_region_tree()
+        self._refresh_summary_labels()
+        self.var_status.set("已沿上一区域转折线生成初始锚点，请在左侧画面拖动调整四角至精确位置。")
+
+    def _sync_density_all_regions(self):
+        self._save_ui_to_active_region()
+        cur = self._active_region()
+        for r in self.regions:
+            r.size_mode = "physical"
+            r.physical_unit = cur.physical_unit
+            r.pixels_per_unit = cur.pixels_per_unit
+        self._refresh_region_tree()
+        self._refresh_summary_labels()
+        self.var_status.set(f"已将全部区域的像素密度统一为 {cur.pixels_per_unit} px/{cur.physical_unit}。")
 
     # ---------- Helpers & UI Updates ----------
+
+    def _on_any_param_changed(self):
+        if self._updating_ui:
+            return
+        self._save_ui_to_active_region()
+        self._refresh_region_tree()
+        self._refresh_summary_labels()
 
     def _update_mode_visibility(self):
         for frm in (self.frm_physical, self.frm_ratio, self.frm_pixels):
             frm.pack_forget()
         mode = self.var_size_mode.get()
         target = {"physical": self.frm_physical, "ratio": self.frm_ratio, "pixels": self.frm_pixels}[mode]
-        # Pack immediately after mode_row (which is the first child of sec_geo)
         children = self.frm_physical.master.winfo_children()
         target.pack(fill="x", after=children[0], pady=(2, 2))
-        self._refresh_summary_labels()
+        if not self._updating_ui:
+            self._save_ui_to_active_region()
+            self._refresh_region_tree()
+            self._refresh_summary_labels()
 
     def _fit_current_view(self):
-        if self.notebook.index("current") == 0:
-            self.src_canvas.fit_to_view()
-        else:
-            self.prev_canvas.fit_to_view()
+        idx = self.notebook.index("current")
+        (self.src_canvas, self.prev_canvas, self.stitch_canvas)[idx].fit_to_view()
 
     def _toggle_overlay(self):
-        self.src_canvas.show_grid = self.var_show_grid.get()
-        self.prev_canvas.show_grid = self.var_show_grid.get()
+        g = self.var_show_grid.get()
+        self.src_canvas.show_grid = g
+        self.prev_canvas.show_grid = g
+        self.stitch_canvas.show_grid = g
         self.src_canvas.show_magnifier = self.var_show_loupe.get()
         self.src_canvas.redraw()
         self.prev_canvas.redraw()
+        self.stitch_canvas.redraw()
 
     def _on_tab_changed(self, _event=None):
-        if self.notebook.index("current") == 1:
-            self._refresh_preview(switch_tab=False)
+        idx = self.notebook.index("current")
+        if idx == 1:
+            self._refresh_region_preview(switch_tab=False)
+        elif idx == 2:
+            self._refresh_stitched_preview(switch_tab=False)
 
     def _open_video(self):
         path = filedialog.askopenfilename(
@@ -883,7 +1397,7 @@ class RectifierApp(tk.Tk):
         self.var_out_dir.set(default_out)
 
         self.src_canvas.set_image_bgr(frame, reset_view=True)
-        self.var_status.set("视频加载成功。请在左侧画面上依次点击 4 个锚点（左上→右上→右下→左下）。")
+        self.var_status.set("视频加载成功。请为当前区域标注 4 个锚点（双坡度斜槽可点击「双平面预设」）。")
         self._refresh_summary_labels()
 
     def _load_frame(self, idx: int):
@@ -901,8 +1415,11 @@ class RectifierApp(tk.Tk):
         self.current_frame_bgr = frame
         self.var_frame_label.set(f"帧: {idx} / {self.video_info.frame_count - 1}")
         self.src_canvas.set_image_bgr(frame, reset_view=False)
-        if self.notebook.index("current") == 1:
-            self._refresh_preview(switch_tab=False)
+        tab = self.notebook.index("current")
+        if tab == 1:
+            self._refresh_region_preview(switch_tab=False)
+        elif tab == 2:
+            self._refresh_stitched_preview(switch_tab=False)
 
     def _on_slider_move(self, val):
         if self._updating_ui or self.video_info is None:
@@ -931,6 +1448,7 @@ class RectifierApp(tk.Tk):
     # ---------- Point Editing ----------
 
     def _on_canvas_points_changed(self, points: list[list[float]]):
+        self._active_region().src_points = [[float(p[0]), float(p[1])] for p in points]
         self._updating_ui = True
         for i in range(4):
             if i < len(points):
@@ -940,6 +1458,7 @@ class RectifierApp(tk.Tk):
                 self.pt_vars[i][0].set("")
                 self.pt_vars[i][1].set("")
         self._updating_ui = False
+        self._refresh_region_tree()
         self._refresh_summary_labels()
 
     def _apply_point_entries(self, _event=None):
@@ -955,30 +1474,37 @@ class RectifierApp(tk.Tk):
                 pts.append([float(sx), float(sy)])
             except ValueError:
                 return
+        self._active_region().src_points = pts
         self.src_canvas.set_points(pts)
+        self._refresh_region_tree()
         self._refresh_summary_labels()
 
     def _auto_order_points(self):
-        if len(self.src_canvas.points) != 4:
-            messagebox.showinfo("提示", "请先选择满 4 个锚点后再排序。")
+        reg = self._active_region()
+        if len(reg.src_points) != 4:
+            messagebox.showinfo("提示", "请先为当前区域选择满 4 个锚点后再排序。")
             return
-        ordered = order_points_clockwise(self.src_canvas.points)
+        ordered = order_points_clockwise(reg.src_points)
+        reg.src_points = ordered
         self.src_canvas.set_points(ordered)
         self._on_canvas_points_changed(ordered)
 
     def _undo_point(self):
-        if self.src_canvas.points:
-            self.src_canvas.points.pop()
-            self.src_canvas.redraw()
-            self._on_canvas_points_changed(self.src_canvas.points)
+        reg = self._active_region()
+        if reg.src_points:
+            reg.src_points.pop()
+            self.src_canvas.set_points(reg.src_points)
+            self._on_canvas_points_changed(reg.src_points)
 
     def _clear_points(self):
+        self._active_region().src_points = []
         self.src_canvas.set_points([])
         self._on_canvas_points_changed([])
 
     def _auto_match_density(self):
-        if len(self.src_canvas.points) != 4:
-            messagebox.showinfo("提示", "请先在画面中选择 4 个锚点。")
+        reg = self._active_region()
+        if len(reg.src_points) != 4:
+            messagebox.showinfo("提示", "请先为当前区域选择 4 个锚点。")
             return
         try:
             pw = float(self.var_phys_w.get())
@@ -986,9 +1512,11 @@ class RectifierApp(tk.Tk):
         except ValueError:
             messagebox.showwarning("参数错误", "请先填写有效的实测物理宽高。")
             return
-        ordered = order_points_clockwise(self.src_canvas.points)
+        ordered = order_points_clockwise(reg.src_points)
         density = estimate_native_density(ordered, pw, ph)
         self.var_px_per_unit.set(str(density))
+        self._save_ui_to_active_region()
+        self._refresh_region_tree()
         self._refresh_summary_labels()
 
     # ---------- Config Building & Serialization ----------
@@ -999,12 +1527,14 @@ class RectifierApp(tk.Tk):
                 return k
         return default_key
 
-    def _build_config(self) -> RectificationConfig:
-        def _f(var: tk.StringVar, default: float) -> float:
-            try:
-                return float(var.get().strip())
-            except ValueError:
-                return default
+    def _key_from_value(self, mapping: dict, display_text: str, default_key: str) -> str:
+        for k, v in mapping.items():
+            if v == display_text:
+                return k
+        return default_key
+
+    def _build_multi_config(self) -> MultiPlaneConfig:
+        self._save_ui_to_active_region()
 
         def _i(var: tk.StringVar, default: int) -> int:
             try:
@@ -1012,23 +1542,8 @@ class RectifierApp(tk.Tk):
             except ValueError:
                 return default
 
-        return RectificationConfig(
-            src_points=[[float(p[0]), float(p[1])] for p in self.src_canvas.points],
-            size_mode=self.var_size_mode.get(),
-            physical_width=_f(self.var_phys_w, 200.0),
-            physical_height=_f(self.var_phys_h, 800.0),
-            physical_unit=self.var_phys_unit.get(),
-            pixels_per_unit=_f(self.var_px_per_unit, 2.0),
-            ratio_w=_f(self.var_ratio_w, 1.0),
-            ratio_h=_f(self.var_ratio_h, 4.0),
-            ratio_ref_axis=self.var_ratio_axis.get(),
-            ratio_ref_pixels=_i(self.var_ratio_px, 800),
-            pixel_width=_i(self.var_px_w, 800),
-            pixel_height=_i(self.var_px_h, 1600),
-            margin_top_pct=max(0.0, _f(self.var_margin_t, 0.0)),
-            margin_bottom_pct=max(0.0, _f(self.var_margin_b, 0.0)),
-            margin_left_pct=max(0.0, _f(self.var_margin_l, 0.0)),
-            margin_right_pct=max(0.0, _f(self.var_margin_r, 0.0)),
+        return MultiPlaneConfig(
+            regions=[PlaneRegionConfig.from_dict(r.to_dict()) for r in self.regions],
             interpolation=self._key_from_display(INTERPOLATION_MODES, self.var_interp.get(), "cubic"),
             grayscale=self.var_grayscale.get(),
             start_frame=max(0, _i(self.var_start_frame, 0)),
@@ -1038,45 +1553,43 @@ class RectifierApp(tk.Tk):
             image_format=self._key_from_display(IMAGE_FORMATS, self.var_img_fmt.get(), "tiff"),
             export_video=self.var_export_video.get(),
             video_codec=self._key_from_display(VIDEO_CODECS, self.var_vid_codec.get(), "raw_avi"),
+            export_separate_regions=self.var_export_separate.get(),
+            export_stitched=self.var_export_stitched.get(),
+            stitch_direction=self._key_from_value(STITCH_DIRECTIONS, self.var_stitch_dir.get(), "horizontal"),
+            stitch_align=self._key_from_value(STITCH_ALIGNMENTS, self.var_stitch_align.get(), "auto_seam"),
         )
 
-    def _apply_config_to_ui(self, cfg: RectificationConfig):
-        self.src_canvas.set_points(cfg.src_points)
-        self._on_canvas_points_changed(cfg.src_points)
-        self.var_size_mode.set(cfg.size_mode)
-        self.var_phys_w.set(str(cfg.physical_width))
-        self.var_phys_h.set(str(cfg.physical_height))
-        self.var_phys_unit.set(cfg.physical_unit)
-        self.var_px_per_unit.set(str(cfg.pixels_per_unit))
-        self.var_ratio_w.set(str(cfg.ratio_w))
-        self.var_ratio_h.set(str(cfg.ratio_h))
-        self.var_ratio_axis.set(cfg.ratio_ref_axis)
-        self.var_ratio_px.set(str(cfg.ratio_ref_pixels))
-        self.var_px_w.set(str(cfg.pixel_width))
-        self.var_px_h.set(str(cfg.pixel_height))
-        self.var_margin_t.set(str(cfg.margin_top_pct))
-        self.var_margin_b.set(str(cfg.margin_bottom_pct))
-        self.var_margin_l.set(str(cfg.margin_left_pct))
-        self.var_margin_r.set(str(cfg.margin_right_pct))
-        self.var_interp.set(INTERPOLATION_MODES.get(cfg.interpolation, INTERPOLATION_MODES["cubic"])[0])
-        self.var_grayscale.set(cfg.grayscale)
-        self.var_export_images.set(cfg.export_images)
-        self.var_img_fmt.set(IMAGE_FORMATS.get(cfg.image_format, IMAGE_FORMATS["tiff"])[0])
-        self.var_export_video.set(cfg.export_video)
-        self.var_vid_codec.set(VIDEO_CODECS.get(cfg.video_codec, VIDEO_CODECS["raw_avi"])[0])
-        self._update_mode_visibility()
+    def _apply_multi_config_to_ui(self, cfg: MultiPlaneConfig):
+        self._updating_ui = True
+        try:
+            self.regions = [PlaneRegionConfig.from_dict(r.to_dict()) for r in cfg.regions] or [PlaneRegionConfig()]
+            self.active_region_idx = 0
+            self.var_interp.set(INTERPOLATION_MODES.get(cfg.interpolation, INTERPOLATION_MODES["cubic"])[0])
+            self.var_grayscale.set(cfg.grayscale)
+            self.var_export_images.set(cfg.export_images)
+            self.var_img_fmt.set(IMAGE_FORMATS.get(cfg.image_format, IMAGE_FORMATS["tiff"])[0])
+            self.var_export_video.set(cfg.export_video)
+            self.var_vid_codec.set(VIDEO_CODECS.get(cfg.video_codec, VIDEO_CODECS["raw_avi"])[0])
+            self.var_export_separate.set(cfg.export_separate_regions)
+            self.var_export_stitched.set(cfg.export_stitched)
+            self.var_stitch_dir.set(STITCH_DIRECTIONS.get(cfg.stitch_direction, STITCH_DIRECTIONS["horizontal"]))
+            self.var_stitch_align.set(STITCH_ALIGNMENTS.get(cfg.stitch_align, STITCH_ALIGNMENTS["auto_seam"]))
+        finally:
+            self._updating_ui = False
+        self._load_active_region_into_ui()
+        self._refresh_region_tree()
         self._refresh_summary_labels()
 
     def _save_config(self):
         path = filedialog.asksaveasfilename(
-            title="保存标定配置",
+            title="保存标定配置 (支持单区域与多平面)",
             defaultextension=".json",
             filetypes=[("JSON 配置文件", "*.json")],
-            initialfile="chute_calibration.json",
+            initialfile="chute_multiplane_calibration.json",
         )
         if not path:
             return
-        cfg = self._build_config()
+        cfg = self._build_multi_config()
         Path(path).write_text(json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
         self.var_status.set(f"标定配置已保存: {Path(path).name}")
 
@@ -1089,65 +1602,114 @@ class RectifierApp(tk.Tk):
             return
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
-            cfg = RectificationConfig.from_dict(data)
-            self._apply_config_to_ui(cfg)
-            self.var_status.set(f"已加载标定配置: {Path(path).name}")
+            cfg = MultiPlaneConfig.from_dict(data)
+            self._apply_multi_config_to_ui(cfg)
+            self.var_status.set(f"已加载标定配置 ({len(cfg.regions)} 个区域): {Path(path).name}")
         except Exception as exc:
             messagebox.showerror("加载失败", f"配置文件解析失败:\n{exc}")
 
     def _refresh_summary_labels(self):
-        cfg = self._build_config()
-        if len(cfg.src_points) != 4:
-            self.var_geom_summary.set(f"已选 {len(cfg.src_points)} / 4 个锚点")
-            self.var_size_est.set("预估磁盘占用: 等待锚点完成")
-            return
-        try:
-            geom = compute_output_geometry(cfg, ensure_even_for_video=cfg.export_video)
-        except Exception as exc:
-            self.var_geom_summary.set(f"参数提示: {exc}")
-            self.var_size_est.set("预估磁盘占用: --")
-            return
+        cfg = self._build_multi_config()
+        reg = self._active_region()
 
-        scale_txt = (
-            f" | 标定: {geom['unit_per_pixel']:.4f} {geom['unit']}/px"
-            if geom["unit_per_pixel"] is not None
-            else ""
-        )
-        self.var_geom_summary.set(
-            f"输出尺寸: {geom['out_w']} × {geom['out_h']} px{scale_txt}"
-        )
+        if len(reg.src_points) != 4:
+            self.var_geom_summary.set(f"[{reg.name}] 已选 {len(reg.src_points)} / 4 个锚点")
+        else:
+            try:
+                geom = compute_output_geometry(reg, ensure_even_for_video=cfg.export_video)
+                scale_txt = (
+                    f" | 标定: {geom['unit_per_pixel']:.4f} {geom['unit']}/px"
+                    if geom["unit_per_pixel"] is not None
+                    else ""
+                )
+                self.var_geom_summary.set(
+                    f"[{reg.name}] 输出: {geom['out_w']} × {geom['out_h']} px{scale_txt}"
+                )
+            except Exception as exc:
+                self.var_geom_summary.set(f"[{reg.name}] 参数提示: {exc}")
 
+        enabled = [r for r in cfg.regions if r.enabled]
+        is_multi = len(enabled) >= 2
+
+        # Stitch summary
+        stitch_layout = None
+        if is_multi and cfg.export_stitched:
+            try:
+                stitch_layout = compute_stitched_layout(
+                    enabled,
+                    direction=cfg.stitch_direction,
+                    align=cfg.stitch_align,
+                    ensure_even_for_video=cfg.export_video,
+                )
+                warn = f" | {' '.join(stitch_layout['warnings'])}" if stitch_layout["warnings"] else ""
+                u_txt = (
+                    f" | 统一标定 {stitch_layout['unified_unit_per_pixel']:.4f} {stitch_layout['unified_unit']}/px"
+                    if stitch_layout["unified_unit_per_pixel"] is not None
+                    else ""
+                )
+                self.var_stitch_summary.set(
+                    f"拼接全景: {stitch_layout['out_w']} × {stitch_layout['out_h']} px{u_txt}{warn}"
+                )
+            except Exception as exc:
+                self.var_stitch_summary.set(f"拼接预览待就绪: {exc}")
+        elif not is_multi:
+            self.var_stitch_summary.set("单区域模式（点击上方「双平面预设」或「+ 添加区域」可启用多平面拼接）")
+        else:
+            self.var_stitch_summary.set("已勾选多区域，可勾选方案 B 开启展开拼接。")
+
+        # Estimate total disk size across all enabled output streams
         n_frames = 1
         if self.video_info is not None:
             s = max(0, min(cfg.start_frame, self.video_info.frame_count - 1))
             e = max(s, min(cfg.end_frame, self.video_info.frame_count - 1))
             n_frames = (e - s) // max(1, cfg.frame_step) + 1
 
-        est = estimate_export_sizes_gb(
-            geom["out_w"],
-            geom["out_h"],
-            n_frames,
-            cfg.grayscale,
-            cfg.export_images,
-            cfg.image_format,
-            cfg.export_video,
-            cfg.video_codec,
-        )
-        self.var_size_est.set(
-            f"共导出 {n_frames} 帧 | 预估占用: 图片 {est['images_gb']:.2f} GB + "
-            f"视频 {est['video_gb']:.2f} GB ≈ {est['total_gb']:.2f} GB"
-        )
+        total_img_gb = 0.0
+        total_vid_gb = 0.0
+        valid_streams = 0
+        do_sep = cfg.export_separate_regions or not is_multi
+        if do_sep:
+            for r in enabled:
+                if len(r.src_points) == 4:
+                    try:
+                        g = compute_output_geometry(r, ensure_even_for_video=cfg.export_video)
+                        est = estimate_export_sizes_gb(
+                            g["out_w"], g["out_h"], n_frames, cfg.grayscale,
+                            cfg.export_images, cfg.image_format, cfg.export_video, cfg.video_codec,
+                        )
+                        total_img_gb += est["images_gb"]
+                        total_vid_gb += est["video_gb"]
+                        valid_streams += 1
+                    except Exception:
+                        pass
+        if is_multi and cfg.export_stitched and stitch_layout is not None:
+            est = estimate_export_sizes_gb(
+                stitch_layout["out_w"], stitch_layout["out_h"], n_frames, cfg.grayscale,
+                cfg.export_images, cfg.image_format, cfg.export_video, cfg.video_codec,
+            )
+            total_img_gb += est["images_gb"]
+            total_vid_gb += est["video_gb"]
+            valid_streams += 1
+
+        if valid_streams == 0:
+            self.var_size_est.set("预估磁盘占用: 等待区域锚点完成")
+        else:
+            self.var_size_est.set(
+                f"共导出 {n_frames} 帧 ({valid_streams} 路输出) | 预估占用: 图片 {total_img_gb:.2f} GB + "
+                f"视频 {total_vid_gb:.2f} GB ≈ {total_img_gb + total_vid_gb:.2f} GB"
+            )
 
     # ---------- Preview & Export ----------
 
-    def _refresh_preview(self, switch_tab: bool = True):
+    def _refresh_region_preview(self, switch_tab: bool = True):
         if self.current_frame_bgr is None:
             if switch_tab:
                 messagebox.showinfo("提示", "请先加载视频文件。")
             return
-        cfg = self._build_config()
+        cfg = self._build_multi_config()
+        reg = cfg.regions[self.active_region_idx]
         try:
-            geom = compute_output_geometry(cfg, ensure_even_for_video=cfg.export_video)
+            geom = compute_output_geometry(reg, ensure_even_for_video=cfg.export_video)
             rect = rectify_frame(
                 self.current_frame_bgr,
                 H=geom["H"],
@@ -1158,13 +1720,66 @@ class RectifierApp(tk.Tk):
             )
         except Exception as exc:
             if switch_tab:
-                messagebox.showwarning("无法生成预览", str(exc))
+                messagebox.showwarning("无法生成区域预览", f"[{reg.name}] {exc}")
             return
 
         self.prev_canvas.preview_inner_quad = geom["dst_quad"]
+        self.prev_canvas.seam_lines = []
+        self.prev_canvas.region_boxes = []
         self.prev_canvas.set_image_bgr(rect, reset_view=True)
         if switch_tab:
             self.notebook.select(1)
+
+    def _refresh_stitched_preview(self, switch_tab: bool = True):
+        if self.current_frame_bgr is None:
+            if switch_tab:
+                messagebox.showinfo("提示", "请先加载视频文件。")
+            return
+        cfg = self._build_multi_config()
+        enabled = [r for r in cfg.regions if r.enabled]
+        try:
+            layout = compute_stitched_layout(
+                enabled,
+                direction=cfg.stitch_direction,
+                align=cfg.stitch_align,
+                ensure_even_for_video=cfg.export_video,
+            )
+            parts = []
+            for pl in layout["placements"]:
+                g = pl["geom"]
+                parts.append(
+                    rectify_frame(
+                        self.current_frame_bgr,
+                        H=g["H"],
+                        out_w=g["out_w"],
+                        out_h=g["out_h"],
+                        interpolation=cfg.interpolation,
+                        grayscale=cfg.grayscale,
+                    )
+                )
+            stitched = compose_stitched_frame(parts, layout, grayscale=cfg.grayscale)
+        except Exception as exc:
+            if switch_tab:
+                messagebox.showwarning("无法生成拼接预览", str(exc))
+            return
+
+        self.stitch_canvas.preview_inner_quad = None
+        orient = "vertical" if layout["direction"] == "horizontal" else "horizontal"
+        self.stitch_canvas.seam_lines = [(orient, float(c)) for c in layout["seam_coords"]]
+        self.stitch_canvas.region_boxes = [
+            (
+                pl["name"],
+                pl["x"],
+                pl["y"],
+                pl["w"],
+                pl["h"],
+                REGION_PALETTE[idx % len(REGION_PALETTE)],
+            )
+            for idx, pl in enumerate(layout["placements"])
+        ]
+        self.stitch_canvas.set_image_bgr(stitched, reset_view=True)
+        if switch_tab:
+            self.notebook.select(2)
 
     def _choose_output_dir(self):
         d = filedialog.askdirectory(title="选择导出目录")
@@ -1182,23 +1797,42 @@ class RectifierApp(tk.Tk):
         if self.video_info is None:
             messagebox.showwarning("未加载视频", "请先打开需要矫正的视频文件。")
             return
-        cfg = self._build_config()
-        valid, msg = validate_quad(cfg.src_points)
-        if not valid:
-            messagebox.showwarning("锚点无效", msg)
+        cfg = self._build_multi_config()
+        enabled = [r for r in cfg.regions if r.enabled]
+        if not enabled:
+            messagebox.showwarning("无启用区域", "请至少启用 1 个区域。")
             return
+        for r in enabled:
+            valid, msg = validate_quad(r.src_points)
+            if not valid:
+                messagebox.showwarning("锚点无效", f"区域「{r.name}」: {msg}")
+                return
         if not cfg.export_images and not cfg.export_video:
-            messagebox.showwarning("未选择输出", "请至少勾选“导出无损图片序列”或“导出视频文件”。")
+            messagebox.showwarning("未选择输出格式", "请至少勾选“导出无损图片序列”或“导出视频文件”。")
             return
+        is_multi = len(enabled) >= 2
+        if is_multi and not cfg.export_separate_regions and not cfg.export_stitched:
+            messagebox.showwarning("未选择多平面方案", "请至少勾选“方案 A（分别导出各区域）”或“方案 B（导出展开拼接全景）”。")
+            return
+
         out_dir = self.var_out_dir.get().strip()
         if not out_dir:
             messagebox.showwarning("未设置输出目录", "请选择输出文件夹。")
             return
 
+        # Pre-validate geometry / stitch layout
         try:
-            compute_output_geometry(cfg, ensure_even_for_video=cfg.export_video)
+            for r in enabled:
+                compute_output_geometry(r, ensure_even_for_video=cfg.export_video)
+            if is_multi and cfg.export_stitched:
+                compute_stitched_layout(
+                    enabled,
+                    direction=cfg.stitch_direction,
+                    align=cfg.stitch_align,
+                    ensure_even_for_video=cfg.export_video,
+                )
         except Exception as exc:
-            messagebox.showwarning("几何参数错误", str(exc))
+            messagebox.showwarning("参数错误", str(exc))
             return
 
         self.cancel_event.clear()
@@ -1209,7 +1843,7 @@ class RectifierApp(tk.Tk):
 
         def _worker():
             try:
-                result = export_rectified(
+                result = export_multi_plane(
                     video_path=self.video_info.path,
                     output_dir=out_dir,
                     config=cfg,
@@ -1242,17 +1876,29 @@ class RectifierApp(tk.Tk):
             return
         self.var_progress.set(100.0)
         self.var_status.set(
-            f"导出完成！共 {result['written_frames']} 帧 ({result['out_w']}×{result['out_h']} px)，"
-            f"耗时 {result['elapsed_sec']:.1f}s。"
+            f"导出完成！共 {result['written_frames']} 帧，耗时 {result['elapsed_sec']:.1f}s。"
         )
         details = [
             f"输出目录: {result['output_dir']}",
             f"PIVlab 标定信息: {Path(result['metadata_path']).name}",
         ]
-        if result["image_dir"]:
-            details.append(f"图片序列目录: {Path(result['image_dir']).name}")
-        if result["video_path"]:
-            details.append(f"视频文件: {Path(result['video_path']).name}")
+        for reg_res in result.get("regions", []):
+            ow, oh = reg_res["output_resolution"]
+            details.append(f"• 独立区域 [{reg_res['name']}] ({ow}×{oh} px)")
+            if reg_res.get("image_sequence_dir"):
+                details.append(f"    图片: {Path(reg_res['image_sequence_dir']).name}")
+            if reg_res.get("video_file"):
+                details.append(f"    视频: {Path(reg_res['video_file']).name}")
+        st = result.get("stitched")
+        if st:
+            ow, oh = st["output_resolution"]
+            details.append(f"• 展开拼接全景 ({ow}×{oh} px, 转折线={st['seam_coords_px']})")
+            if st.get("image_sequence_dir"):
+                details.append(f"    图片: {Path(st['image_sequence_dir']).name}")
+            if st.get("video_file"):
+                details.append(f"    视频: {Path(st['video_file']).name}")
+            if st.get("pivlab_mask_file"):
+                details.append(f"    掩膜: {Path(st['pivlab_mask_file']).name}")
         messagebox.showinfo("导出完成", "\n".join(details))
 
     def _on_export_error(self, exc: Exception):

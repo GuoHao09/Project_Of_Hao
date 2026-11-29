@@ -1,10 +1,11 @@
-"""Core perspective rectification and lossless export engine for chute PIV videos."""
+"""Core perspective rectification and lossless export engine for single & multi-plane chute PIV videos."""
 
 from __future__ import annotations
 
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -51,6 +52,27 @@ VIDEO_CODECS = {
     ),
 }
 
+STITCH_DIRECTIONS = {
+    "horizontal": "水平拼接 (左 → 右，如斜槽接右侧平板)",
+    "vertical": "垂直拼接 (上 → 下)",
+}
+
+STITCH_ALIGNMENTS = {
+    "auto_seam": "自动按坡度转折线对齐 (推荐)",
+    "center": "居中对齐",
+    "start": "顶对齐 / 左对齐",
+    "end": "底对齐 / 右对齐",
+}
+
+REGION_PALETTE = [
+    "#00ff88",  # Region 1: emerald green
+    "#ff9800",  # Region 2: orange
+    "#e040fb",  # Region 3: magenta
+    "#00d4ff",  # Region 4: cyan
+    "#ffee58",  # Region 5: yellow
+    "#ff5252",  # Region 6: coral red
+]
+
 
 @dataclass
 class VideoInfo:
@@ -66,7 +88,12 @@ class VideoInfo:
 
 
 @dataclass
-class RectificationConfig:
+class PlaneRegionConfig:
+    """Geometry and anchor points for a single planar surface (e.g. chute or deposition table)."""
+
+    name: str = "区域1_斜槽"
+    enabled: bool = True
+
     # Source anchor points in order: TL, TR, BR, BL (pixel coordinates in source frame)
     src_points: list[list[float]] = field(default_factory=list)
 
@@ -95,20 +122,46 @@ class RectificationConfig:
     margin_left_pct: float = 0.0
     margin_right_pct: float = 0.0
 
-    # Processing options
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "PlaneRegionConfig":
+        valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
+        filtered = {k: v for k, v in data.items() if k in valid_fields}
+        return cls(**filtered)
+
+
+@dataclass
+class RectificationConfig:
+    """Single-region config (kept for full backward compatibility)."""
+
+    src_points: list[list[float]] = field(default_factory=list)
+    size_mode: str = "physical"
+    physical_width: float = 200.0
+    physical_height: float = 800.0
+    physical_unit: str = "mm"
+    pixels_per_unit: float = 2.0
+    ratio_w: float = 1.0
+    ratio_h: float = 4.0
+    ratio_ref_axis: str = "width"
+    ratio_ref_pixels: int = 800
+    pixel_width: int = 800
+    pixel_height: int = 1600
+    margin_top_pct: float = 0.0
+    margin_bottom_pct: float = 0.0
+    margin_left_pct: float = 0.0
+    margin_right_pct: float = 0.0
     interpolation: str = "cubic"
     grayscale: bool = False
     start_frame: int = 0
     end_frame: int = 0
     frame_step: int = 1
-
-    # Export options
     export_images: bool = True
-    image_format: str = "tiff"  # "tiff" | "png"
-    png_compression: int = 1  # 0-9, lossless; 1 is very fast
-
+    image_format: str = "tiff"
+    png_compression: int = 1
     export_video: bool = True
-    video_codec: str = "raw_avi"  # key of VIDEO_CODECS
+    video_codec: str = "raw_avi"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -118,6 +171,93 @@ class RectificationConfig:
         valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in data.items() if k in valid_fields}
         return cls(**filtered)
+
+    def to_multi_plane(self) -> "MultiPlaneConfig":
+        region = PlaneRegionConfig(
+            name="区域1_斜槽",
+            enabled=True,
+            src_points=[[float(p[0]), float(p[1])] for p in self.src_points],
+            size_mode=self.size_mode,
+            physical_width=self.physical_width,
+            physical_height=self.physical_height,
+            physical_unit=self.physical_unit,
+            pixels_per_unit=self.pixels_per_unit,
+            ratio_w=self.ratio_w,
+            ratio_h=self.ratio_h,
+            ratio_ref_axis=self.ratio_ref_axis,
+            ratio_ref_pixels=self.ratio_ref_pixels,
+            pixel_width=self.pixel_width,
+            pixel_height=self.pixel_height,
+            margin_top_pct=self.margin_top_pct,
+            margin_bottom_pct=self.margin_bottom_pct,
+            margin_left_pct=self.margin_left_pct,
+            margin_right_pct=self.margin_right_pct,
+        )
+        return MultiPlaneConfig(
+            regions=[region],
+            interpolation=self.interpolation,
+            grayscale=self.grayscale,
+            start_frame=self.start_frame,
+            end_frame=self.end_frame,
+            frame_step=self.frame_step,
+            export_images=self.export_images,
+            image_format=self.image_format,
+            png_compression=self.png_compression,
+            export_video=self.export_video,
+            video_codec=self.video_codec,
+            export_separate_regions=True,
+            export_stitched=False,
+        )
+
+
+@dataclass
+class MultiPlaneConfig:
+    """Full configuration supporting 1..N planar regions + optional unfolding stitch."""
+
+    regions: list[PlaneRegionConfig] = field(default_factory=lambda: [PlaneRegionConfig()])
+
+    # Processing options
+    interpolation: str = "cubic"
+    grayscale: bool = False
+    start_frame: int = 0
+    end_frame: int = 0
+    frame_step: int = 1
+
+    # Export formats
+    export_images: bool = True
+    image_format: str = "tiff"
+    png_compression: int = 1
+    export_video: bool = True
+    video_codec: str = "raw_avi"
+
+    # Multi-plane modes
+    export_separate_regions: bool = True
+    export_stitched: bool = False
+    stitch_direction: str = "horizontal"  # "horizontal" | "vertical"
+    stitch_align: str = "auto_seam"  # "auto_seam" | "center" | "start" | "end"
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["config_version"] = 2
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "MultiPlaneConfig":
+        # Backward compatible with v1 single-region JSON files
+        if "regions" not in data:
+            return RectificationConfig.from_dict(data).to_multi_plane()
+        valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
+        filtered = {k: v for k, v in data.items() if k in valid_fields and k != "regions"}
+        raw_regions = data.get("regions") or []
+        regions = [PlaneRegionConfig.from_dict(r) for r in raw_regions]
+        if not regions:
+            regions = [PlaneRegionConfig()]
+        return cls(regions=regions, **filtered)
+
+
+def sanitize_filename(name: str, fallback: str = "region") -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name.strip())
+    return cleaned or fallback
 
 
 def find_ffmpeg_executable() -> Optional[str]:
@@ -171,7 +311,6 @@ def read_video_frame(video_path: str, frame_index: int) -> np.ndarray:
         cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
         ok, frame = cap.read()
         if not ok or frame is None:
-            # Fallback: seek to 0 and step if container doesn't support exact seek
             cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
             for _ in range(frame_index + 1):
                 ok, frame = cap.read()
@@ -189,15 +328,11 @@ def order_points_clockwise(points: Sequence[Sequence[float]]) -> list[list[float
     if len(points) != 4:
         raise ValueError("需要恰好 4 个锚点。")
     pts = np.array(points, dtype=np.float64)
-    # Sort by angle around centroid to avoid self-intersection, then rotate so TL is first
     center = pts.mean(axis=0)
     angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
     ordered = pts[np.argsort(angles)]
-    # Rotate so the point with smallest (x + y) is index 0 (top-left)
     tl_idx = int(np.argmin(ordered[:, 0] + ordered[:, 1]))
     ordered = np.roll(ordered, -tl_idx, axis=0)
-    # Ensure clockwise orientation in image coordinates (x right, y down):
-    # cross product of (TR - TL) x (BL - TL) should be positive
     v1 = ordered[1] - ordered[0]
     v2 = ordered[3] - ordered[0]
     if v1[0] * v2[1] - v1[1] * v2[0] < 0:
@@ -218,7 +353,6 @@ def validate_quad(points: Sequence[Sequence[float]]) -> Tuple[bool, str]:
     )
     if area < 10.0:
         return False, "4 个锚点面积过小或共线，请重新选择。"
-    # Check convexity via consistent cross-product signs
     signs = []
     for i in range(4):
         p0 = pts[i]
@@ -229,7 +363,7 @@ def validate_quad(points: Sequence[Sequence[float]]) -> Tuple[bool, str]:
             return False, "存在三点共线，请调整锚点位置。"
         signs.append(cross > 0)
     if not (all(signs) or not any(signs)):
-        return False, "4 个锚点构成凹四边形或交叉顺序，请点击“自动排序”或重新调整。"
+        return False, "4 个锚点构成凹四边形或交叉顺序，请点击“自动顺时针排序”或重新调整。"
     return True, "OK"
 
 
@@ -253,7 +387,7 @@ def estimate_native_density(
 
 
 def compute_output_geometry(
-    config: RectificationConfig,
+    config: RectificationConfig | PlaneRegionConfig,
     ensure_even_for_video: bool = False,
 ) -> dict:
     """Compute target rectangle size, margins, total output size, and homography matrix."""
@@ -294,8 +428,6 @@ def compute_output_geometry(
     out_w = max(2, int(round(rect_w + margin_l + margin_r)))
     out_h = max(2, int(round(rect_h + margin_t + margin_b)))
 
-    # Video codecs (like H.264 / MJPEG) work cleanly when dimensions are even.
-    # Padding 1px on the right/bottom does NOT distort the homography ratio at all!
     if ensure_even_for_video:
         if out_w % 2 != 0:
             out_w += 1
@@ -328,6 +460,166 @@ def compute_output_geometry(
         "out_h": out_h,
         "unit_per_pixel": unit_per_pixel,
         "unit": config.physical_unit if config.size_mode == "physical" else None,
+        "pixels_per_unit": config.pixels_per_unit if config.size_mode == "physical" else None,
+    }
+
+
+def compute_stitched_layout(
+    regions: Sequence[PlaneRegionConfig],
+    direction: str = "horizontal",
+    align: str = "auto_seam",
+    ensure_even_for_video: bool = False,
+) -> dict:
+    """
+    Compute seamless unfolding layout for >=2 enabled planar regions.
+
+    In 'auto_seam' mode, projects adjacent regions' shared hinge/crease boundary
+    points via homography so narrower/wider planes align at exact physical position.
+    """
+    enabled = [r for r in regions if r.enabled]
+    if len(enabled) < 2:
+        raise ValueError("展开拼接模式至少需要 2 个已启用且完成标定的区域。")
+
+    geoms = []
+    for r in enabled:
+        try:
+            g = compute_output_geometry(r, ensure_even_for_video=False)
+        except Exception as exc:
+            raise ValueError(f"[{r.name}] {exc}") from exc
+        g["name"] = r.name
+        g["region"] = r
+        geoms.append(g)
+
+    n = len(geoms)
+    warnings: list[str] = []
+
+    # Check physical scale consistency across planes
+    scales = [(g["unit"], g["pixels_per_unit"]) for g in geoms if g["pixels_per_unit"] is not None]
+    if len(scales) == n:
+        units = {u for u, _ in scales}
+        vals = [v for _, v in scales]
+        if len(units) > 1 or (max(vals) - min(vals)) / max(1e-6, max(vals)) > 0.01:
+            warnings.append("提示：各区域像素密度(px/单位)不一致，建议点击「同步像素密度」后再拼接。")
+
+    if direction == "horizontal":
+        x_offsets = [0]
+        for i in range(1, n):
+            x_offsets.append(x_offsets[-1] + geoms[i - 1]["out_w"])
+
+        max_h = max(g["out_h"] for g in geoms)
+        raw_y = [0.0] * n
+
+        if align == "center":
+            raw_y = [(max_h - g["out_h"]) / 2.0 for g in geoms]
+        elif align == "start":
+            raw_y = [0.0] * n
+        elif align == "end":
+            raw_y = [float(max_h - g["out_h"]) for g in geoms]
+        elif align == "auto_seam":
+            raw_y[0] = 0.0
+            for i in range(1, n):
+                prev_g = geoms[i - 1]
+                curr_g = geoms[i]
+                # Prev region's right edge (TR=1, BR=2) lies on the shared crease line
+                seam_src = np.array([prev_g["src_quad"][1], prev_g["src_quad"][2]], dtype=np.float32).reshape(-1, 1, 2)
+                proj_in_curr = cv2.perspectiveTransform(seam_src, curr_g["H"]).reshape(-1, 2)
+                y_prev = np.array([prev_g["dst_quad"][1, 1], prev_g["dst_quad"][2, 1]], dtype=np.float64)
+                y_curr = proj_in_curr[:, 1].astype(np.float64)
+                delta = float(np.mean(y_prev - y_curr))
+                # Sanity guard if the two regions do not actually share a nearby seam
+                if not math.isfinite(delta) or abs(delta) > 2.5 * max(prev_g["out_h"], curr_g["out_h"]):
+                    delta = (prev_g["out_h"] - curr_g["out_h"]) / 2.0
+                    warnings.append(f"[{prev_g['name']}→{curr_g['name']}] 未检测到重合转折线，已回退为居中对齐。")
+                raw_y[i] = raw_y[i - 1] + delta
+        else:
+            raise ValueError(f"未知对齐方式: {align}")
+
+        min_y = min(raw_y)
+        y_offsets = [int(round(y - min_y)) for y in raw_y]
+        out_w = sum(g["out_w"] for g in geoms)
+        out_h = max(y_offsets[i] + geoms[i]["out_h"] for i in range(n))
+        seam_coords = x_offsets[1:]
+    elif direction == "vertical":
+        y_offsets = [0]
+        for i in range(1, n):
+            y_offsets.append(y_offsets[-1] + geoms[i - 1]["out_h"])
+
+        max_w = max(g["out_w"] for g in geoms)
+        raw_x = [0.0] * n
+
+        if align == "center":
+            raw_x = [(max_w - g["out_w"]) / 2.0 for g in geoms]
+        elif align == "start":
+            raw_x = [0.0] * n
+        elif align == "end":
+            raw_x = [float(max_w - g["out_w"]) for g in geoms]
+        elif align == "auto_seam":
+            raw_x[0] = 0.0
+            for i in range(1, n):
+                prev_g = geoms[i - 1]
+                curr_g = geoms[i]
+                # Prev region's bottom edge (BL=3, BR=2) lies on shared crease line
+                seam_src = np.array([prev_g["src_quad"][3], prev_g["src_quad"][2]], dtype=np.float32).reshape(-1, 1, 2)
+                proj_in_curr = cv2.perspectiveTransform(seam_src, curr_g["H"]).reshape(-1, 2)
+                x_prev = np.array([prev_g["dst_quad"][3, 0], prev_g["dst_quad"][2, 0]], dtype=np.float64)
+                x_curr = proj_in_curr[:, 0].astype(np.float64)
+                delta = float(np.mean(x_prev - x_curr))
+                if not math.isfinite(delta) or abs(delta) > 2.5 * max(prev_g["out_w"], curr_g["out_w"]):
+                    delta = (prev_g["out_w"] - curr_g["out_w"]) / 2.0
+                    warnings.append(f"[{prev_g['name']}→{curr_g['name']}] 未检测到重合转折线，已回退为居中对齐。")
+                raw_x[i] = raw_x[i - 1] + delta
+        else:
+            raise ValueError(f"未知对齐方式: {align}")
+
+        min_x = min(raw_x)
+        x_offsets = [int(round(x - min_x)) for x in raw_x]
+        out_w = max(x_offsets[i] + geoms[i]["out_w"] for i in range(n))
+        out_h = sum(g["out_h"] for g in geoms)
+        seam_coords = y_offsets[1:]
+    else:
+        raise ValueError(f"未知拼接方向: {direction}")
+
+    if ensure_even_for_video:
+        if out_w % 2 != 0:
+            out_w += 1
+        if out_h % 2 != 0:
+            out_h += 1
+
+    if out_w > 16384 or out_h > 16384:
+        raise ValueError(f"拼接后总尺寸过大 ({out_w}×{out_h})，请适当调低像素密度。")
+
+    placements = []
+    for i, g in enumerate(geoms):
+        placements.append(
+            {
+                "name": g["name"],
+                "geom": g,
+                "x": x_offsets[i],
+                "y": y_offsets[i],
+                "w": g["out_w"],
+                "h": g["out_h"],
+            }
+        )
+
+    # Check if all regions share a single unified physical scale
+    unified_unit = None
+    unified_upp = None
+    if len(scales) == n and len({u for u, _ in scales}) == 1:
+        vals = [v for _, v in scales]
+        if (max(vals) - min(vals)) / max(1e-6, max(vals)) <= 0.01:
+            unified_unit = scales[0][0]
+            unified_upp = 1.0 / float(np.mean(vals))
+
+    return {
+        "out_w": out_w,
+        "out_h": out_h,
+        "direction": direction,
+        "align": align,
+        "placements": placements,
+        "seam_coords": seam_coords,
+        "warnings": warnings,
+        "unified_unit": unified_unit,
+        "unified_unit_per_pixel": unified_upp,
     }
 
 
@@ -341,10 +633,7 @@ def rectify_frame(
 ) -> np.ndarray:
     """Apply perspective rectification to a single BGR frame."""
     _, interp_flag = INTERPOLATION_MODES.get(interpolation, INTERPOLATION_MODES["cubic"])
-    if grayscale:
-        src = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-    else:
-        src = frame_bgr
+    src = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY) if grayscale else frame_bgr
     return cv2.warpPerspective(
         src,
         H,
@@ -353,6 +642,37 @@ def rectify_frame(
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=0,
     )
+
+
+def compose_stitched_frame(
+    rectified_list: Sequence[np.ndarray],
+    layout: dict,
+    grayscale: bool = False,
+) -> np.ndarray:
+    """Place pre-rectified region frames onto the unified unfolded canvas."""
+    out_w = layout["out_w"]
+    out_h = layout["out_h"]
+    if grayscale:
+        canvas = np.zeros((out_h, out_w), dtype=np.uint8)
+    else:
+        canvas = np.zeros((out_h, out_w, 3), dtype=np.uint8)
+
+    for rect_img, pl in zip(rectified_list, layout["placements"]):
+        x, y, w, h = pl["x"], pl["y"], pl["w"], pl["h"]
+        rh, rw = rect_img.shape[:2]
+        use_w = min(w, rw)
+        use_h = min(h, rh)
+        canvas[y : y + use_h, x : x + use_w] = rect_img[:use_h, :use_w]
+    return canvas
+
+
+def build_stitched_mask(layout: dict) -> np.ndarray:
+    """Build binary mask (255 = valid rectified area, 0 = padded empty area) for PIVlab."""
+    mask = np.zeros((layout["out_h"], layout["out_w"]), dtype=np.uint8)
+    for pl in layout["placements"]:
+        x, y, w, h = pl["x"], pl["y"], pl["w"], pl["h"]
+        mask[y : y + h, x : x + w] = 255
+    return mask
 
 
 def estimate_export_sizes_gb(
@@ -365,18 +685,14 @@ def estimate_export_sizes_gb(
     export_video: bool,
     video_codec: str,
 ) -> dict[str, float]:
-    """Roughly estimate disk space usage in GB for user awareness."""
+    """Roughly estimate disk space usage in GB for one output stream."""
     channels = 1 if grayscale else 3
     raw_bytes_total = float(out_w) * float(out_h) * channels * max(1, num_frames)
     raw_gb = raw_bytes_total / (1024 ** 3)
 
     img_gb = 0.0
     if export_images:
-        if image_format == "tiff":
-            img_gb = raw_gb * 1.01
-        else:
-            # Lossless PNG on textured debris flow typically ~55%-75% of raw
-            img_gb = raw_gb * 0.65
+        img_gb = raw_gb * (1.01 if image_format == "tiff" else 0.65)
 
     vid_gb = 0.0
     if export_video:
@@ -398,7 +714,6 @@ def _save_image_unicode_safe(path: Path, img: np.ndarray, image_format: str, png
         params = [cv2.IMWRITE_PNG_COMPRESSION, int(max(0, min(9, png_compression)))]
     else:
         ext = ".tif"
-        # Compression=1 means uncompressed TIFF in libtiff/OpenCV
         params = [cv2.IMWRITE_TIFF_COMPRESSION, 1]
     ok, buf = cv2.imencode(ext, img, params)
     if not ok:
@@ -439,12 +754,9 @@ def _build_ffmpeg_cmd(
     ]
 
     if video_codec == "raw_avi":
-        # Uncompressed AVI (BGR24 or Gray8)
         cmd += ["-c:v", "rawvideo", "-pix_fmt", in_pix_fmt]
     elif video_codec == "mjpeg_avi":
-        # Ultra-high quality MJPEG AVI; MATLAB VideoReader supports this reliably
-        out_pix = "yuvj420p" if not grayscale else "yuvj420p"
-        cmd += ["-c:v", "mjpeg", "-q:v", "1", "-huffman", "optimal", "-pix_fmt", out_pix]
+        cmd += ["-c:v", "mjpeg", "-q:v", "1", "-huffman", "optimal", "-pix_fmt", "yuvj420p"]
     elif video_codec == "ffv1_mkv":
         out_pix = "gray" if grayscale else "bgr0"
         cmd += ["-c:v", "ffv1", "-level", "3", "-slicecrc", "1", "-pix_fmt", out_pix]
@@ -460,89 +772,223 @@ def _build_ffmpeg_cmd(
     return cmd
 
 
-def export_rectified(
+class _OutputStreamWriter:
+    """Manages one image-sequence dir and/or one FFmpeg lossless video pipe."""
+
+    def __init__(
+        self,
+        out_root: Path,
+        prefix: str,
+        out_w: int,
+        out_h: int,
+        out_fps: float,
+        grayscale: bool,
+        export_images: bool,
+        image_format: str,
+        png_compression: int,
+        export_video: bool,
+        video_codec: str,
+        ffmpeg_exe: Optional[str],
+    ):
+        self.export_images = export_images
+        self.image_format = image_format
+        self.png_compression = png_compression
+        self.export_video = export_video
+        self.img_ext = IMAGE_FORMATS[image_format][1]
+        self.img_dir: Optional[Path] = None
+        self.video_path: Optional[Path] = None
+        self.ffmpeg_proc: Optional[subprocess.Popen] = None
+        self._stderr_chunks: list[bytes] = []
+        self._stderr_thread: Optional[threading.Thread] = None
+
+        if export_images:
+            self.img_dir = out_root / f"{prefix}_frames_{image_format}"
+            self.img_dir.mkdir(parents=True, exist_ok=True)
+
+        if export_video:
+            if not ffmpeg_exe:
+                raise RuntimeError("未找到 FFmpeg，请安装 FFmpeg 或 imageio-ffmpeg。")
+            _, ext, _ = VIDEO_CODECS[video_codec]
+            self.video_path = out_root / f"{prefix}_rectified_{video_codec}{ext}"
+            cmd = _build_ffmpeg_cmd(
+                ffmpeg_exe=ffmpeg_exe,
+                output_video_path=str(self.video_path),
+                out_w=out_w,
+                out_h=out_h,
+                out_fps=out_fps,
+                grayscale=grayscale,
+                video_codec=video_codec,
+            )
+            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            self.ffmpeg_proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                creationflags=creationflags,
+            )
+
+            def _drain(pipe):
+                try:
+                    while True:
+                        chunk = pipe.read(4096)
+                        if not chunk:
+                            break
+                        self._stderr_chunks.append(chunk)
+                except Exception:
+                    pass
+
+            self._stderr_thread = threading.Thread(
+                target=_drain, args=(self.ffmpeg_proc.stderr,), daemon=True
+            )
+            self._stderr_thread.start()
+
+    def write_frame(self, frame_num: int, img: np.ndarray) -> None:
+        if self.export_images and self.img_dir is not None:
+            img_path = self.img_dir / f"frame_{frame_num:06d}{self.img_ext}"
+            _save_image_unicode_safe(img_path, img, self.image_format, self.png_compression)
+
+        if self.export_video and self.ffmpeg_proc is not None and self.ffmpeg_proc.stdin is not None:
+            try:
+                self.ffmpeg_proc.stdin.write(img.tobytes())
+            except BrokenPipeError as exc:
+                raise RuntimeError("FFmpeg 写入管道中断，请检查磁盘空间或编码器设置。") from exc
+
+    def close(self, cancelled: bool = False) -> None:
+        if self.ffmpeg_proc is not None:
+            if self.ffmpeg_proc.stdin is not None:
+                try:
+                    self.ffmpeg_proc.stdin.close()
+                except Exception:
+                    pass
+            ret = self.ffmpeg_proc.wait()
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(timeout=2.0)
+            if not cancelled and ret != 0:
+                err_text = b"".join(self._stderr_chunks).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"FFmpeg 导出失败 (exit {ret}): {err_text}")
+
+
+def export_multi_plane(
     video_path: str,
     output_dir: str,
-    config: RectificationConfig,
+    config: MultiPlaneConfig,
     progress_callback: Optional[Callable[[int, int, float, float], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict:
     """
-    Stream source video frames, apply perspective rectification, and export
-    lossless image sequence and/or lossless video file plus PIVlab calibration metadata.
+    Single-pass streaming export supporting 1..N planar regions:
+    - Independent per-region outputs (recommended for quantitative PIVlab per plane)
+    - Optional seamless unfolded stitched output (with exact seam coordinates & PIVlab mask)
     """
     if not config.export_images and not config.export_video:
-        raise ValueError("请至少勾选一种输出方式（图片序列或视频文件）。")
+        raise ValueError("请至少勾选一种输出格式（图片序列或视频文件）。")
+
+    enabled_regions = [r for r in config.regions if r.enabled]
+    if not enabled_regions:
+        raise ValueError("至少需要启用 1 个区域。")
+
+    is_multi = len(enabled_regions) >= 2
+    do_separate = config.export_separate_regions or not is_multi
+    do_stitched = config.export_stitched and is_multi
+    if not do_separate and not do_stitched:
+        raise ValueError("请至少勾选“分别导出各独立区域”或“导出展开拼接全景”。")
 
     info = probe_video(video_path)
-    geom = compute_output_geometry(config, ensure_even_for_video=config.export_video)
-    H = geom["H"]
-    out_w = geom["out_w"]
-    out_h = geom["out_h"]
-
     start_f = max(0, min(int(config.start_frame), info.frame_count - 1))
     end_f = max(start_f, min(int(config.end_frame), info.frame_count - 1))
     step = max(1, int(config.frame_step))
     total_target_frames = (end_f - start_f) // step + 1
     out_fps = info.fps / step
 
+    # Precompute geometries
+    sep_geoms: list[dict] = []
+    if do_separate:
+        for r in enabled_regions:
+            g = compute_output_geometry(r, ensure_even_for_video=config.export_video)
+            g["region"] = r
+            sep_geoms.append(g)
+
+    stitch_layout: Optional[dict] = None
+    if do_stitched:
+        stitch_layout = compute_stitched_layout(
+            enabled_regions,
+            direction=config.stitch_direction,
+            align=config.stitch_align,
+            ensure_even_for_video=config.export_video,
+        )
+
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     stem = Path(video_path).stem
+    ffmpeg_exe = find_ffmpeg_executable() if config.export_video else None
 
-    img_dir: Optional[Path] = None
-    if config.export_images:
-        img_dir = out_root / f"{stem}_frames_{config.image_format}"
-        img_dir.mkdir(parents=True, exist_ok=True)
+    sep_writers: list[_OutputStreamWriter] = []
+    stitch_writer: Optional[_OutputStreamWriter] = None
 
-    video_out_path: Optional[Path] = None
-    ffmpeg_proc: Optional[subprocess.Popen] = None
-    stderr_chunks: list[bytes] = []
-    stderr_thread: Optional[threading.Thread] = None
+    try:
+        if do_separate:
+            used_names: dict[str, int] = {}
+            for idx, g in enumerate(sep_geoms):
+                r: PlaneRegionConfig = g["region"]
+                if not is_multi:
+                    prefix = stem
+                else:
+                    safe = sanitize_filename(r.name, f"region{idx + 1}")
+                    count = used_names.get(safe, 0) + 1
+                    used_names[safe] = count
+                    tag = safe if count == 1 else f"{safe}_{count}"
+                    prefix = f"{stem}_{tag}"
+                writer = _OutputStreamWriter(
+                    out_root=out_root,
+                    prefix=prefix,
+                    out_w=g["out_w"],
+                    out_h=g["out_h"],
+                    out_fps=out_fps,
+                    grayscale=config.grayscale,
+                    export_images=config.export_images,
+                    image_format=config.image_format,
+                    png_compression=config.png_compression,
+                    export_video=config.export_video,
+                    video_codec=config.video_codec,
+                    ffmpeg_exe=ffmpeg_exe,
+                )
+                sep_writers.append(writer)
 
-    if config.export_video:
-        ffmpeg_exe = find_ffmpeg_executable()
-        if not ffmpeg_exe:
-            raise RuntimeError("未找到 FFmpeg，请安装 FFmpeg 或 imageio-ffmpeg。")
-        _, ext, _ = VIDEO_CODECS[config.video_codec]
-        video_out_path = out_root / f"{stem}_rectified_{config.video_codec}{ext}"
-        cmd = _build_ffmpeg_cmd(
-            ffmpeg_exe=ffmpeg_exe,
-            output_video_path=str(video_out_path),
-            out_w=out_w,
-            out_h=out_h,
-            out_fps=out_fps,
-            grayscale=config.grayscale,
-            video_codec=config.video_codec,
-        )
-        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        ffmpeg_proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            creationflags=creationflags,
-        )
-
-        def _drain_stderr(pipe):
+        if do_stitched and stitch_layout is not None:
+            stitch_writer = _OutputStreamWriter(
+                out_root=out_root,
+                prefix=f"{stem}_stitched",
+                out_w=stitch_layout["out_w"],
+                out_h=stitch_layout["out_h"],
+                out_fps=out_fps,
+                grayscale=config.grayscale,
+                export_images=config.export_images,
+                image_format=config.image_format,
+                png_compression=config.png_compression,
+                export_video=config.export_video,
+                video_codec=config.video_codec,
+                ffmpeg_exe=ffmpeg_exe,
+            )
+    except Exception:
+        for w in sep_writers:
             try:
-                while True:
-                    chunk = pipe.read(4096)
-                    if not chunk:
-                        break
-                    stderr_chunks.append(chunk)
+                w.close(cancelled=True)
             except Exception:
                 pass
-
-        stderr_thread = threading.Thread(
-            target=_drain_stderr, args=(ffmpeg_proc.stderr,), daemon=True
-        )
-        stderr_thread.start()
+        if stitch_writer is not None:
+            try:
+                stitch_writer.close(cancelled=True)
+            except Exception:
+                pass
+        raise
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        if ffmpeg_proc:
-            ffmpeg_proc.kill()
+        for w in sep_writers:
+            w.close(cancelled=True)
+        if stitch_writer is not None:
+            stitch_writer.close(cancelled=True)
         raise RuntimeError(f"无法打开视频文件: {video_path}")
 
     written = 0
@@ -554,8 +1000,6 @@ def export_rectified(
             cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
 
         current_f = start_f
-        _, img_ext = IMAGE_FORMATS[config.image_format]
-
         while current_f <= end_f:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
@@ -566,28 +1010,50 @@ def export_rectified(
                 break
 
             if (current_f - start_f) % step == 0:
-                rect = rectify_frame(
-                    frame,
-                    H=H,
-                    out_w=out_w,
-                    out_h=out_h,
-                    interpolation=config.interpolation,
-                    grayscale=config.grayscale,
-                )
-
                 written += 1
 
-                if config.export_images and img_dir is not None:
-                    img_path = img_dir / f"frame_{written:06d}{img_ext}"
-                    _save_image_unicode_safe(
-                        img_path, rect, config.image_format, config.png_compression
-                    )
+                # Rectify & write separate regions
+                sep_frames: list[np.ndarray] = []
+                if do_separate:
+                    for g, writer in zip(sep_geoms, sep_writers):
+                        rect = rectify_frame(
+                            frame,
+                            H=g["H"],
+                            out_w=g["out_w"],
+                            out_h=g["out_h"],
+                            interpolation=config.interpolation,
+                            grayscale=config.grayscale,
+                        )
+                        writer.write_frame(written, rect)
+                        sep_frames.append(rect)
 
-                if config.export_video and ffmpeg_proc is not None and ffmpeg_proc.stdin is not None:
-                    try:
-                        ffmpeg_proc.stdin.write(rect.tobytes())
-                    except BrokenPipeError as exc:
-                        raise RuntimeError("FFmpeg 写入管道中断，请检查磁盘空间或编码器设置。") from exc
+                # Rectify & write stitched canvas
+                if do_stitched and stitch_layout is not None and stitch_writer is not None:
+                    stitch_parts = []
+                    for idx, pl in enumerate(stitch_layout["placements"]):
+                        g = pl["geom"]
+                        # Reuse rectified frame if dimensions match separate export (saves CPU!)
+                        if (
+                            do_separate
+                            and idx < len(sep_frames)
+                            and sep_frames[idx].shape[1] == g["out_w"]
+                            and sep_frames[idx].shape[0] == g["out_h"]
+                        ):
+                            part = sep_frames[idx]
+                        else:
+                            part = rectify_frame(
+                                frame,
+                                H=g["H"],
+                                out_w=g["out_w"],
+                                out_h=g["out_h"],
+                                interpolation=config.interpolation,
+                                grayscale=config.grayscale,
+                            )
+                        stitch_parts.append(part)
+                    stitched_img = compose_stitched_frame(
+                        stitch_parts, stitch_layout, grayscale=config.grayscale
+                    )
+                    stitch_writer.write_frame(written, stitched_img)
 
                 if progress_callback is not None:
                     elapsed = max(1e-6, time.perf_counter() - t0)
@@ -599,22 +1065,71 @@ def export_rectified(
             current_f += 1
     finally:
         cap.release()
-        if ffmpeg_proc is not None:
-            if ffmpeg_proc.stdin is not None:
-                try:
-                    ffmpeg_proc.stdin.close()
-                except Exception:
-                    pass
-            ret = ffmpeg_proc.wait()
-            if stderr_thread is not None:
-                stderr_thread.join(timeout=2.0)
-            if not cancelled and ret != 0:
-                err_text = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"FFmpeg 导出失败 (exit {ret}): {err_text}")
+        first_err = None
+        for w in sep_writers:
+            try:
+                w.close(cancelled=cancelled)
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
+        if stitch_writer is not None:
+            try:
+                stitch_writer.close(cancelled=cancelled)
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
 
-    # Write scientific calibration metadata JSON for PIVlab
-    meta_path = out_root / f"{stem}_pivlab_calibration.json"
+    # Save PIVlab calibration metadata + optional stitched mask
     dt_ms = 1000.0 / out_fps if out_fps > 0 else 0.0
+    region_results = []
+    for g, writer in zip(sep_geoms, sep_writers):
+        r: PlaneRegionConfig = g["region"]
+        region_results.append(
+            {
+                "name": r.name,
+                "output_resolution": [g["out_w"], g["out_h"]],
+                "rect_inner_size_px": [round(g["rect_w"], 3), round(g["rect_h"], 3)],
+                "src_points_tl_tr_br_bl": r.src_points,
+                "dst_points_tl_tr_br_bl": g["dst_quad"].tolist(),
+                "homography_matrix": g["H"].tolist(),
+                "physical_unit": g["unit"],
+                "unit_per_pixel": g["unit_per_pixel"],
+                "pixels_per_unit": g["pixels_per_unit"],
+                "image_sequence_dir": str(writer.img_dir) if writer.img_dir else None,
+                "video_file": str(writer.video_path) if writer.video_path else None,
+            }
+        )
+
+    stitched_result = None
+    if do_stitched and stitch_layout is not None and stitch_writer is not None:
+        mask_path = out_root / f"{stem}_stitched_pivlab_mask.png"
+        mask_img = build_stitched_mask(stitch_layout)
+        _save_image_unicode_safe(mask_path, mask_img, "png", png_compression=3)
+        stitched_result = {
+            "output_resolution": [stitch_layout["out_w"], stitch_layout["out_h"]],
+            "direction": stitch_layout["direction"],
+            "align": stitch_layout["align"],
+            "seam_coords_px": stitch_layout["seam_coords"],
+            "unified_unit": stitch_layout["unified_unit"],
+            "unified_unit_per_pixel": stitch_layout["unified_unit_per_pixel"],
+            "placements": [
+                {
+                    "name": pl["name"],
+                    "bbox_xywh": [pl["x"], pl["y"], pl["w"], pl["h"]],
+                    "physical_unit": pl["geom"]["unit"],
+                    "unit_per_pixel": pl["geom"]["unit_per_pixel"],
+                }
+                for pl in stitch_layout["placements"]
+            ],
+            "pivlab_mask_file": str(mask_path),
+            "image_sequence_dir": str(stitch_writer.img_dir) if stitch_writer.img_dir else None,
+            "video_file": str(stitch_writer.video_path) if stitch_writer.video_path else None,
+            "warnings": stitch_layout["warnings"],
+        }
+
+    meta_path = out_root / f"{stem}_pivlab_calibration.json"
     metadata = {
         "source_video": video_path,
         "source_resolution": [info.width, info.height],
@@ -622,36 +1137,51 @@ def export_rectified(
         "exported_frames": written,
         "frame_range": {"start": start_f, "end": end_f, "step": step},
         "output_fps": out_fps,
-        "output_resolution": [out_w, out_h],
-        "rect_inner_size_px": [round(geom["rect_w"], 3), round(geom["rect_h"], 3)],
         "grayscale": config.grayscale,
         "interpolation": config.interpolation,
-        "src_points_tl_tr_br_bl": config.src_points,
-        "dst_points_tl_tr_br_bl": geom["dst_quad"].tolist(),
-        "homography_matrix": H.tolist(),
         "pivlab_hints": {
             "time_step_dt_ms": round(dt_ms, 6),
-            "physical_unit": geom["unit"],
-            "unit_per_pixel": geom["unit_per_pixel"],
-            "pixels_per_unit": config.pixels_per_unit if config.size_mode == "physical" else None,
-            "note": "在 PIVlab -> Calibration 中填入 time_step_dt_ms 及对应空间标尺即可直接换算真实流速。",
+            "note": (
+                "多平面场景建议优先对各独立区域分别在 PIVlab 中标定计算；"
+                "若使用展开拼接图，可在 PIVlab 中将转折线附近约 1 个查询窗口区域及黑边设为 Mask。"
+            ),
         },
-        "outputs": {
-            "image_sequence_dir": str(img_dir) if img_dir else None,
-            "video_file": str(video_out_path) if video_out_path else None,
-        },
+        "regions": region_results,
+        "stitched": stitched_result,
         "cancelled": cancelled,
     }
     meta_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    # Keep top-level keys compatible with v1 single-region callers
+    first_reg = region_results[0] if region_results else None
     return {
         "cancelled": cancelled,
         "written_frames": written,
         "output_dir": str(out_root),
-        "image_dir": str(img_dir) if img_dir else None,
-        "video_path": str(video_out_path) if video_out_path else None,
         "metadata_path": str(meta_path),
         "elapsed_sec": time.perf_counter() - t0,
-        "out_w": out_w,
-        "out_h": out_h,
+        "regions": region_results,
+        "stitched": stitched_result,
+        # Backward-compat convenience fields
+        "image_dir": first_reg["image_sequence_dir"] if first_reg else (stitched_result["image_sequence_dir"] if stitched_result else None),
+        "video_path": first_reg["video_file"] if first_reg else (stitched_result["video_file"] if stitched_result else None),
+        "out_w": first_reg["output_resolution"][0] if first_reg else (stitched_result["output_resolution"][0] if stitched_result else 0),
+        "out_h": first_reg["output_resolution"][1] if first_reg else (stitched_result["output_resolution"][1] if stitched_result else 0),
     }
+
+
+def export_rectified(
+    video_path: str,
+    output_dir: str,
+    config: RectificationConfig,
+    progress_callback: Optional[Callable[[int, int, float, float], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> dict:
+    """Backward-compatible wrapper for single-region RectificationConfig."""
+    return export_multi_plane(
+        video_path=video_path,
+        output_dir=output_dir,
+        config=config.to_multi_plane(),
+        progress_callback=progress_callback,
+        cancel_event=cancel_event,
+    )
