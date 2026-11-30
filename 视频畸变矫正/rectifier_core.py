@@ -17,6 +17,10 @@ from typing import Callable, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+# Prevent non-headless opencv-python on Linux from hijacking Qt6's platform plugin path with Qt5 plugins.
+if "cv2" in os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH", ""):
+    os.environ.pop("QT_QPA_PLATFORM_PLUGIN_PATH", None)
+
 
 INTERPOLATION_MODES = {
     "cubic": ("双三次插值 INTER_CUBIC (推荐 PIV)", cv2.INTER_CUBIC),

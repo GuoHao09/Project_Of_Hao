@@ -1,4 +1,4 @@
-"""Startup dependency check + optional auto-install (standard library only, import this BEFORE cv2/numpy/PIL).
+"""Startup dependency check + optional auto-install (standard library only, import BEFORE PySide6/cv2/numpy).
 
 Usage (top of app.py):
     from dependency_check import ensure_dependencies
@@ -27,9 +27,10 @@ MIN_PYTHON = (3, 9)
 @dataclass(frozen=True)
 class Requirement:
     module: str  # import name
-    dist: str  # pip distribution name (also used to read installed version)
+    dist: str  # preferred pip distribution name
     min_version: str  # minimum acceptable version
     purpose: str
+    alt_dists: tuple[str, ...] = ()
     optional_if_ffmpeg_on_path: bool = False
 
     @property
@@ -38,10 +39,16 @@ class Requirement:
 
 
 REQUIREMENTS = [
-    Requirement("cv2", "opencv-python", "4.5", "透视变换与图像读写"),
+    Requirement("PySide6", "PySide6", "6.5", "Qt6 图形界面"),
+    Requirement(
+        "cv2",
+        "opencv-python-headless",
+        "4.5",
+        "透视变换与视频/图像读写",
+        alt_dists=("opencv-python", "opencv-contrib-python", "opencv-contrib-python-headless"),
+    ),
     Requirement("numpy", "numpy", "1.21", "数值计算"),
-    Requirement("PIL", "pillow", "9.1", "界面图像显示"),
-    Requirement("imageio_ffmpeg", "imageio-ffmpeg", "0.4.5", "无损视频导出 (内置 FFmpeg)", True),
+    Requirement("imageio_ffmpeg", "imageio-ffmpeg", "0.4.5", "无损视频导出 (内置 FFmpeg)", (), True),
 ]
 
 
@@ -60,13 +67,15 @@ def _parse_version(text: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
-def _installed_version(dist: str) -> Optional[str]:
-    try:
-        from importlib import metadata
+def _installed_version(dists: tuple[str, ...]) -> Optional[str]:
+    from importlib import metadata
 
-        return metadata.version(dist)
-    except Exception:
-        return None
+    for dist in dists:
+        try:
+            return metadata.version(dist)
+        except Exception:
+            continue
+    return None
 
 
 def find_problems() -> list[Requirement]:
@@ -76,37 +85,73 @@ def find_problems() -> list[Requirement]:
         if req.optional_if_ffmpeg_on_path and shutil.which("ffmpeg"):
             continue
         if importlib.util.find_spec(req.module) is None:
-            # opencv may be installed under another distribution name (headless / contrib) -> still missing module
             problems.append(req)
             continue
-        ver = _installed_version(req.dist)
-        # Alternative opencv builds (opencv-python-headless, opencv-contrib-python) have a different dist name:
-        # if the module imports but we cannot read this dist's version, accept it.
+        ver = _installed_version((req.dist, *req.alt_dists))
         if ver is not None and _parse_version(ver) < _parse_version(req.min_version):
             problems.append(req)
     return problems
 
 
-def _tk_available() -> bool:
-    return importlib.util.find_spec("tkinter") is not None
-
-
 def _show_gui_message(title: str, text: str, ask: bool = False) -> bool:
-    try:
-        import tkinter as tk
-        from tkinter import messagebox
-
-        root = tk.Tk()
-        root.withdraw()
+    """Show a native dialog without tkinter (uses PySide6 if present, else Win32 / macOS / zenity)."""
+    # 1. Use Qt if PySide6 is already importable
+    if importlib.util.find_spec("PySide6") is not None:
         try:
-            root.attributes("-topmost", True)
+            from PySide6.QtWidgets import QApplication, QMessageBox
+
+            app = QApplication.instance() or QApplication(sys.argv[:1])
+            if ask:
+                ans = QMessageBox.question(
+                    None,
+                    title,
+                    text,
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                return ans == QMessageBox.StandardButton.Yes
+            QMessageBox.information(None, title, text)
+            return True
         except Exception:
             pass
-        result = messagebox.askyesno(title, text, parent=root) if ask else (messagebox.showinfo(title, text, parent=root) or True)
-        root.destroy()
-        return bool(result)
-    except Exception:
-        return False
+
+    # 2. Native Win32 MessageBoxW via standard-library ctypes (zero extra packages)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            # MB_YESNO=0x04, MB_ICONQUESTION=0x20, MB_OK=0x00, MB_ICONINFORMATION=0x40, MB_TOPMOST=0x40000
+            flags = (0x04 | 0x20 | 0x40000) if ask else (0x00 | 0x40 | 0x40000)
+            ret = ctypes.windll.user32.MessageBoxW(0, text, title, flags)
+            return (ret == 6) if ask else True  # IDYES == 6
+        except Exception:
+            return False
+
+    # 3. macOS AppleScript fallback
+    if sys.platform == "darwin" and shutil.which("osascript"):
+        try:
+            escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+            escaped_t = title.replace("\\", "\\\\").replace('"', '\\"')
+            if ask:
+                script = f'display dialog "{escaped}" with title "{escaped_t}" buttons {{"取消", "安装"}} default button "安装"'
+                proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+                return proc.returncode == 0
+            script = f'display dialog "{escaped}" with title "{escaped_t}" buttons {{"确定"}} default button "确定"'
+            subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+            return True
+        except Exception:
+            return False
+
+    # 4. Linux zenity fallback
+    if shutil.which("zenity"):
+        try:
+            mode = "--question" if ask else "--info"
+            proc = subprocess.run(["zenity", mode, "--title", title, "--text", text], capture_output=True)
+            return (proc.returncode == 0) if ask else True
+        except Exception:
+            return False
+
+    return False
 
 
 def _ask_yes_no(title: str, text: str) -> bool:
@@ -116,14 +161,13 @@ def _ask_yes_no(title: str, text: str) -> bool:
             return ans in ("", "y", "yes", "是")
         except EOFError:
             return False
-    # Launched by double-click / .bat with no interactive stdin -> use a dialog
     return _show_gui_message(title, text, ask=True)
 
 
 def _notify(title: str, text: str) -> None:
     print(text)
     if sys.stdin is None or not sys.stdin.isatty():
-        _show_gui_message(title, text)
+        _show_gui_message(title, text, ask=False)
 
 
 def _run_pip(specs: list[str]) -> tuple[bool, str]:
@@ -151,7 +195,6 @@ def ensure_dependencies(argv: Optional[list[str]] = None) -> None:
     check_only = "--check-deps" in argv
     no_install = "--no-auto-install" in argv or os.environ.get("RECTIFIER_NO_AUTO_INSTALL") == "1"
     assume_yes = "--yes" in argv or "-y" in argv
-    # strip our flags so other code never sees them
     for flag in ("--check-deps", "--no-auto-install", "--yes", "-y"):
         while flag in sys.argv:
             sys.argv.remove(flag)
@@ -161,16 +204,6 @@ def ensure_dependencies(argv: Optional[list[str]] = None) -> None:
             "Python 版本过低",
             f"需要 Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} 或更高版本，当前为 {sys.version.split()[0]}。\n"
             "请从 https://www.python.org/downloads/ 安装新版 Python。",
-        )
-        sys.exit(1)
-
-    if not _tk_available():
-        _notify(
-            "缺少 Tkinter",
-            "未找到 Tkinter（界面库，无法通过 pip 安装）。\n"
-            "• Windows / macOS：请用 python.org 的安装包并勾选 tcl/tk。\n"
-            "• Debian/Ubuntu：sudo apt install python3-tk\n"
-            "• Fedora：sudo dnf install python3-tkinter",
         )
         sys.exit(1)
 
@@ -207,7 +240,12 @@ def ensure_dependencies(argv: Optional[list[str]] = None) -> None:
         tail = "\n".join(out.strip().splitlines()[-12:])
         hint = ""
         if "externally-managed-environment" in out:
-            hint = "\n\n当前 Python 受系统保护 (PEP 668)，请先创建虚拟环境：\n  python -m venv .venv\n  .venv\\Scripts\\activate   (Linux/macOS: source .venv/bin/activate)\n  pip install -r requirements.txt"
+            hint = (
+                "\n\n当前 Python 受系统保护 (PEP 668)，请先创建虚拟环境：\n"
+                "  python -m venv .venv\n"
+                "  .venv\\Scripts\\activate   (Linux/macOS: source .venv/bin/activate)\n"
+                "  pip install -r requirements.txt"
+            )
         elif "Permission" in out or "Access is denied" in out:
             hint = "\n\n可能没有写入权限，可尝试加 --user 或使用虚拟环境。"
         _notify("自动安装失败", f"自动安装未成功：\n{tail}{hint}\n\n{manual}")
