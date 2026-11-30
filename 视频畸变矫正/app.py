@@ -5,11 +5,19 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import sys
 import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Optional
+
+# Make sure sibling modules import regardless of the working directory, then verify third-party packages
+# (offers to pip-install anything missing) BEFORE importing cv2 / numpy / PIL.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dependency_check import ensure_dependencies  # noqa: E402
+
+ensure_dependencies()
 
 import cv2
 import numpy as np
@@ -26,21 +34,26 @@ from rectifier_core import (
     PlaneRegionConfig,
     VideoInfo,
     compose_stitched_frame,
+    compute_cover_rect_uv,
     compute_output_geometry,
     compute_stitched_layout,
     estimate_export_sizes_gb,
     estimate_native_density,
     export_multi_plane,
+    export_rect_corners_in_source,
     order_points_clockwise,
     probe_video,
     read_video_frame,
     rectify_frame,
+    resolve_export_rect_uv,
+    source_to_uv,
     validate_quad,
 )
 
 
 POINT_LABELS = ["1: 左上 (TL)", "2: 右上 (TR)", "3: 右下 (BR)", "4: 左下 (BL)"]
 POINT_COLORS = ["#ff4d4f", "#52c41a", "#1890ff", "#faad14"]
+EXPORT_COLOR = "#ffd700"
 
 
 def _enable_windows_dpi_awareness() -> None:
@@ -98,13 +111,19 @@ class ImageViewport(tk.Canvas):
         parent,
         interactive_points: bool = False,
         on_points_changed=None,
+        on_export_corner_changed=None,
         empty_hint: str = "",
         **kwargs,
     ):
         super().__init__(parent, bg="#1e1e1e", highlightthickness=0, **kwargs)
         self.interactive_points = interactive_points
         self.on_points_changed = on_points_changed
+        self.on_export_corner_changed = on_export_corner_changed
         self.empty_hint = empty_hint
+
+        # Export-region quad (TL, TR, BR, BL in source pixels); None when not in custom export mode
+        self.export_quad: Optional[list[list[float]]] = None
+        self._drag_export_idx: Optional[int] = None
 
         self.frame_rgb: Optional[np.ndarray] = None
         # Multi-region overlay state for source canvas
@@ -266,11 +285,41 @@ class ImageViewport(tk.Canvas):
         ih, iw = self.frame_rgb.shape[:2]
         return max(0.0, min(float(iw - 1), x)), max(0.0, min(float(ih - 1), y))
 
+    def _find_hit_export_corner(self, cx: float, cy: float, radius: float = 13.0) -> tuple[Optional[int], float]:
+        if not self.export_quad:
+            return None, radius + 1.0
+        best_idx = None
+        best_d = radius
+        for idx, (px, py) in enumerate(self.export_quad):
+            sx, sy = self.img_to_canvas(px, py)
+            d = ((sx - cx) ** 2 + (sy - cy) ** 2) ** 0.5
+            if d <= best_d:
+                best_d = d
+                best_idx = idx
+        return best_idx, best_d
+
+    def _pick_handle(self, cx: float, cy: float) -> tuple[str, Optional[int]]:
+        """Return ("anchor"|"export"|"", idx) for the nearest draggable handle (anchors win ties)."""
+        a_idx = self._find_hit_point(cx, cy)
+        e_idx, e_d = self._find_hit_export_corner(cx, cy)
+        if a_idx is not None:
+            sx, sy = self.img_to_canvas(*self.points[a_idx])
+            a_d = ((sx - cx) ** 2 + (sy - cy) ** 2) ** 0.5
+            if e_idx is not None and e_d < a_d - 0.5:
+                return "export", e_idx
+            return "anchor", a_idx
+        if e_idx is not None:
+            return "export", e_idx
+        return "", None
+
     def _on_left_down(self, event):
         if self.frame_rgb is None:
             return
-        hit = self._find_hit_point(event.x, event.y)
-        if hit is not None:
+        kind, hit = self._pick_handle(event.x, event.y)
+        if kind == "export":
+            self._drag_export_idx = hit
+            return
+        if kind == "anchor" and hit is not None:
             self._drag_pt_idx = hit
             self._hover_img_xy = (self.points[hit][0], self.points[hit][1])
             self.redraw()
@@ -290,6 +339,12 @@ class ImageViewport(tk.Canvas):
                 self.redraw()
 
     def _on_left_drag(self, event):
+        if self._drag_export_idx is not None and self.frame_rgb is not None:
+            ix, iy = self.canvas_to_img(event.x, event.y)
+            if self.on_export_corner_changed:
+                self.on_export_corner_changed(self._drag_export_idx, ix, iy)
+            self.redraw()
+            return
         if self._drag_pt_idx is None or self.frame_rgb is None:
             return
         ix, iy = self.canvas_to_img(event.x, event.y)
@@ -306,6 +361,7 @@ class ImageViewport(tk.Canvas):
 
     def _on_left_up(self, _event):
         self._drag_pt_idx = None
+        self._drag_export_idx = None
 
     def _on_mouse_move(self, event):
         if self.frame_rgb is None:
@@ -314,13 +370,14 @@ class ImageViewport(tk.Canvas):
         ih, iw = self.frame_rgb.shape[:2]
         if 0 <= ix < iw and 0 <= iy < ih:
             self._hover_img_xy = (ix, iy)
-            hit = self._find_hit_point(event.x, event.y)
-            self.configure(cursor="hand2" if hit is not None else "crosshair")
+            kind, _ = self._pick_handle(event.x, event.y)
+            self.configure(cursor="hand2" if kind else "crosshair")
             if self.show_magnifier:
                 self._draw_magnifier()
         else:
             self._hover_img_xy = None
-            self.configure(cursor="")
+            kind, _ = self._pick_handle(event.x, event.y)
+            self.configure(cursor="hand2" if kind else "")
             self.delete("loupe")
 
     def _on_mouse_leave(self, _event):
@@ -371,10 +428,27 @@ class ImageViewport(tk.Canvas):
 
         if self.interactive_points:
             self._draw_all_regions_overlay()
+            self._draw_export_overlay()
             if self.show_magnifier and self._hover_img_xy is not None:
                 self._draw_magnifier()
         else:
             self._draw_preview_overlay()
+
+    def _draw_export_overlay(self) -> None:
+        """Draw the (independent) export region quad with draggable corner handles."""
+        if not self.export_quad or len(self.export_quad) != 4:
+            return
+        c_pts = [self.img_to_canvas(p[0], p[1]) for p in self.export_quad]
+        flat = [v for pt in c_pts for v in pt]
+        self.create_polygon(*flat, outline=EXPORT_COLOR, fill="", width=3, dash=(10, 5))
+        for sx, sy in c_pts:
+            self.create_rectangle(sx - 6, sy - 6, sx + 6, sy + 6, outline="#000000", width=1, fill=EXPORT_COLOR)
+        lx, ly = c_pts[0]
+        for off, col in ((1, "#000000"), (0, EXPORT_COLOR)):
+            self.create_text(
+                lx + 10 + off, ly - 14 + off, text="导出区域 (拖动方块调整)", fill=col,
+                font=("Microsoft YaHei UI", 10, "bold"), anchor="w",
+            )
 
     def _draw_all_regions_overlay(self) -> None:
         # 1. Draw inactive regions first (subtle dashed outline + centroid label)
@@ -606,6 +680,7 @@ class RectifierApp(tk.Tk):
         self.export_thread: Optional[threading.Thread] = None
         self.last_output_dir: Optional[str] = None
         self._updating_ui = False
+        self._suppress_overlay_redraw = False
 
         # Multi-region model state (starts with 1 region; 1-click switch to dual-plane!)
         self.regions: list[PlaneRegionConfig] = [PlaneRegionConfig(name="区域1_斜槽")]
@@ -652,6 +727,13 @@ class RectifierApp(tk.Tk):
         self.var_margin_l = tk.StringVar(value="0")
         self.var_margin_r = tk.StringVar(value="0")
 
+        # Export region (independent of calibration quad): percent of calibration rect, 0..100 = calib rect
+        self.var_export_mode = tk.StringVar(value="calib")
+        self.var_ex_l = tk.StringVar(value="0")
+        self.var_ex_t = tk.StringVar(value="0")
+        self.var_ex_r = tk.StringVar(value="100")
+        self.var_ex_b = tk.StringVar(value="100")
+
         # Global processing & frame range
         self.var_interp = tk.StringVar(value=INTERPOLATION_MODES["cubic"][0])
         self.var_grayscale = tk.BooleanVar(value=False)
@@ -694,6 +776,11 @@ class RectifierApp(tk.Tk):
             self.var_margin_b,
             self.var_margin_l,
             self.var_margin_r,
+            self.var_export_mode,
+            self.var_ex_l,
+            self.var_ex_t,
+            self.var_ex_r,
+            self.var_ex_b,
             self.var_grayscale,
             self.var_start_frame,
             self.var_end_frame,
@@ -741,7 +828,10 @@ class RectifierApp(tk.Tk):
         self.notebook.add(tab_stitch, text="  3. 多区域展开拼接预览  ")
 
         self.src_canvas = ImageViewport(
-            tab_src, interactive_points=True, on_points_changed=self._on_canvas_points_changed
+            tab_src,
+            interactive_points=True,
+            on_points_changed=self._on_canvas_points_changed,
+            on_export_corner_changed=self._on_export_corner_dragged,
         )
         self.src_canvas.pack(fill="both", expand=True)
 
@@ -916,17 +1006,7 @@ class RectifierApp(tk.Tk):
         ttk.Label(self.frm_pixels, text="矩形高 (px):").grid(row=0, column=2, sticky="w", padx=(6, 0))
         ttk.Entry(self.frm_pixels, textvariable=self.var_px_h, width=10).grid(row=0, column=3, padx=4)
 
-        margin_row = ttk.Frame(sec_geo)
-        margin_row.pack(fill="x", pady=(6, 2))
-        ttk.Label(margin_row, text="外扩边距(%):").pack(side="left")
-        for lbl_txt, var in (
-            ("上", self.var_margin_t),
-            ("下", self.var_margin_b),
-            ("左", self.var_margin_l),
-            ("右", self.var_margin_r),
-        ):
-            ttk.Label(margin_row, text=lbl_txt).pack(side="left", padx=(6, 1))
-            ttk.Entry(margin_row, textvariable=var, width=4).pack(side="left")
+        margin_row = None  # margins moved into section 4b (export region)
 
         interp_row = ttk.Frame(sec_geo)
         interp_row.pack(fill="x", pady=(4, 2))
@@ -940,11 +1020,72 @@ class RectifierApp(tk.Tk):
         ).pack(side="left", padx=6, fill="x", expand=True)
 
         ttk.Label(
-            sec_geo, textvariable=self.var_geom_summary, foreground="#0066cc", font=("Microsoft YaHei UI", 9, "bold")
+            sec_geo, textvariable=self.var_geom_summary, foreground="#0066cc", font=("Microsoft YaHei UI", 9, "bold"),
+            wraplength=395,
         ).pack(anchor="w", pady=(6, 0))
 
+        # 4b. Export region (decoupled from calibration quad)
+        sec_ex = ttk.LabelFrame(
+            ctrl, text="4b. 导出区域 (可与矫正区域分开选择)", style="Section.TLabelframe", padding=8
+        )
+        sec_ex.pack(fill="x", padx=4, pady=4)
+        ttk.Label(
+            sec_ex,
+            text="锚点只用于标定(如A4纸)；导出范围可单独设定，不必局限于锚点围成的区域。",
+            foreground="#555555",
+            wraplength=395,
+        ).pack(anchor="w", pady=(0, 4))
+        ex_mode_row = ttk.Frame(sec_ex)
+        ex_mode_row.pack(fill="x")
+        ttk.Radiobutton(
+            ex_mode_row, text="同标定区域 (可外扩边距)", variable=self.var_export_mode, value="calib",
+            command=self._on_export_mode_changed,
+        ).pack(side="left", padx=2)
+        ttk.Radiobutton(
+            ex_mode_row, text="自定义导出区域", variable=self.var_export_mode, value="custom",
+            command=self._on_export_mode_changed,
+        ).pack(side="left", padx=8)
+
+        # Mode "calib": legacy outward margins
+        self.frm_ex_calib = ttk.Frame(sec_ex)
+        ttk.Label(self.frm_ex_calib, text="外扩边距(%):").pack(side="left")
+        for lbl_txt, var in (
+            ("上", self.var_margin_t),
+            ("下", self.var_margin_b),
+            ("左", self.var_margin_l),
+            ("右", self.var_margin_r),
+        ):
+            ttk.Label(self.frm_ex_calib, text=lbl_txt).pack(side="left", padx=(6, 1))
+            ttk.Entry(self.frm_ex_calib, textvariable=var, width=5).pack(side="left")
+
+        # Mode "custom": explicit export rectangle in the rectified plane
+        self.frm_ex_custom = ttk.Frame(sec_ex)
+        ttk.Label(
+            self.frm_ex_custom,
+            text=(
+                "以标定矩形为参照 (0% ~ 100% = 标定矩形边界)。左/上 < 0% 或 右/下 > 100% 表示向标定区域外延伸，"
+                "也可在「1. 原视频选点」画面中拖动金色方块直接调整。"
+            ),
+            foreground="#555555",
+            wraplength=395,
+        ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 4))
+        for col, (lbl_txt, var) in enumerate(
+            (
+                ("左 (%)", self.var_ex_l),
+                ("上 (%)", self.var_ex_t),
+                ("右 (%)", self.var_ex_r),
+                ("下 (%)", self.var_ex_b),
+            )
+        ):
+            ttk.Label(self.frm_ex_custom, text=lbl_txt).grid(row=1, column=col, sticky="w", padx=3)
+            ttk.Entry(self.frm_ex_custom, textvariable=var, width=8).grid(row=2, column=col, padx=3, pady=(0, 4))
+        ex_btns = ttk.Frame(self.frm_ex_custom)
+        ex_btns.grid(row=3, column=0, columnspan=4, sticky="we")
+        ttk.Button(ex_btns, text="覆盖整个视频画面", command=self._export_cover_frame).pack(side="left", padx=2)
+        ttk.Button(ex_btns, text="重置为标定区域", command=self._export_reset_to_calib).pack(side="left", padx=2)
+
         # 5. Frame Range & Color
-        sec_rng = ttk.LabelFrame(ctrl, text="5. 帧范围与色彩", style="Section.TLabelframe", padding=8)
+        sec_rng = ttk.LabelFrame(ctrl, text="6. 帧范围与色彩", style="Section.TLabelframe", padding=8)
         sec_rng.pack(fill="x", padx=4, pady=4)
         rng_row = ttk.Frame(sec_rng)
         rng_row.pack(fill="x")
@@ -962,7 +1103,7 @@ class RectifierApp(tk.Tk):
         ).pack(anchor="w", pady=(6, 0))
 
         # 6. Export Settings (including Multi-Plane options)
-        sec_exp = ttk.LabelFrame(ctrl, text="6. 无损导出设置 (支持多平面独立 + 展开拼接)", style="Section.TLabelframe", padding=8)
+        sec_exp = ttk.LabelFrame(ctrl, text="7. 无损导出设置 (支持多平面独立 + 展开拼接)", style="Section.TLabelframe", padding=8)
         sec_exp.pack(fill="x", padx=4, pady=4)
 
         out_row = ttk.Frame(sec_exp)
@@ -1033,7 +1174,7 @@ class RectifierApp(tk.Tk):
         ttk.Label(sec_exp, textvariable=self.var_size_est, foreground="#8c5400", wraplength=395).pack(anchor="w")
 
         # 7. Actions & Progress
-        sec_run = ttk.LabelFrame(ctrl, text="7. 执行导出", style="Section.TLabelframe", padding=8)
+        sec_run = ttk.LabelFrame(ctrl, text="8. 执行导出", style="Section.TLabelframe", padding=8)
         sec_run.pack(fill="x", padx=4, pady=4)
 
         btn_row = ttk.Frame(sec_run)
@@ -1090,6 +1231,13 @@ class RectifierApp(tk.Tk):
         reg.margin_bottom_pct = max(0.0, _f(self.var_margin_b, reg.margin_bottom_pct))
         reg.margin_left_pct = max(0.0, _f(self.var_margin_l, reg.margin_left_pct))
         reg.margin_right_pct = max(0.0, _f(self.var_margin_r, reg.margin_right_pct))
+        reg.export_mode = self.var_export_mode.get()
+        reg.export_rect = [
+            _f(self.var_ex_l, reg.export_rect[0] * 100.0) / 100.0,
+            _f(self.var_ex_t, reg.export_rect[1] * 100.0) / 100.0,
+            _f(self.var_ex_r, reg.export_rect[2] * 100.0) / 100.0,
+            _f(self.var_ex_b, reg.export_rect[3] * 100.0) / 100.0,
+        ]
 
     def _load_active_region_into_ui(self) -> None:
         reg = self._active_region()
@@ -1119,10 +1267,115 @@ class RectifierApp(tk.Tk):
             self.var_margin_b.set(str(reg.margin_bottom_pct))
             self.var_margin_l.set(str(reg.margin_left_pct))
             self.var_margin_r.set(str(reg.margin_right_pct))
+            self.var_export_mode.set(reg.export_mode)
+            self._set_export_vars(reg.export_rect)
         finally:
             self._updating_ui = False
         self._update_mode_visibility()
+        self._update_export_mode_visibility()
         self._sync_canvas_regions()
+
+    def _set_export_vars(self, rect) -> None:
+        """Write export rect (calib units) into the percent entry boxes (no side effects)."""
+        prev = self._updating_ui
+        self._updating_ui = True
+        try:
+            for var, val in zip((self.var_ex_l, self.var_ex_t, self.var_ex_r, self.var_ex_b), rect):
+                var.set(f"{float(val) * 100.0:.2f}")
+        finally:
+            self._updating_ui = prev
+
+    def _update_export_mode_visibility(self) -> None:
+        self.frm_ex_calib.pack_forget()
+        self.frm_ex_custom.pack_forget()
+        if self.var_export_mode.get() == "custom":
+            self.frm_ex_custom.pack(fill="x", pady=(6, 0))
+        else:
+            self.frm_ex_calib.pack(fill="x", pady=(6, 0))
+
+    def _on_export_mode_changed(self) -> None:
+        self._save_ui_to_active_region()
+        reg = self._active_region()
+        if reg.export_mode == "custom" and all(abs(a - b) < 1e-9 for a, b in zip(reg.export_rect, [0, 0, 1, 1])):
+            # Start from something visibly different from the anchors so the handles are draggable
+            reg.export_rect = [-0.5, -0.5, 1.5, 1.5]
+            if self.video_info is not None and len(reg.src_points) == 4:
+                try:
+                    reg.export_rect = compute_cover_rect_uv(reg, self.video_info.width, self.video_info.height)
+                except Exception:
+                    pass
+            self._set_export_vars(reg.export_rect)
+        self._update_export_mode_visibility()
+        self._refresh_region_tree()
+        self._refresh_summary_labels()
+
+    def _export_cover_frame(self) -> None:
+        self._save_ui_to_active_region()
+        reg = self._active_region()
+        if self.video_info is None:
+            messagebox.showinfo("提示", "请先加载视频文件。")
+            return
+        try:
+            reg.export_rect = compute_cover_rect_uv(reg, self.video_info.width, self.video_info.height)
+        except Exception as exc:
+            messagebox.showwarning("无法计算", str(exc))
+            return
+        reg.export_mode = "custom"
+        self._set_export_vars(reg.export_rect)  # must precede the mode var (its trace re-saves UI -> region)
+        self.var_export_mode.set("custom")
+        self._set_export_vars(reg.export_rect)
+        self._update_export_mode_visibility()
+        self._refresh_region_tree()
+        self._refresh_summary_labels()
+        self.var_status.set("导出区域已设为覆盖整个视频画面 (落在平面范围内的部分)；可拖动金色方块微调。")
+
+    def _export_reset_to_calib(self) -> None:
+        reg = self._active_region()
+        reg.export_rect = [0.0, 0.0, 1.0, 1.0]
+        self._set_export_vars(reg.export_rect)
+        self._refresh_region_tree()
+        self._refresh_summary_labels()
+
+    def _refresh_export_overlay(self, redraw: bool = True) -> None:
+        """Compute the export quad (in source pixels) for the active region and hand it to the canvas."""
+        quad = None
+        reg = self._active_region()
+        if reg.export_mode == "custom" and len(reg.src_points) == 4:
+            try:
+                quad = export_rect_corners_in_source(reg.src_points, resolve_export_rect_uv(reg))
+            except Exception:
+                quad = None
+        if quad != self.src_canvas.export_quad:
+            self.src_canvas.export_quad = quad
+            if redraw:
+                self.src_canvas.redraw()
+
+    def _on_export_corner_dragged(self, idx: int, ix: float, iy: float) -> None:
+        reg = self._active_region()
+        if reg.export_mode != "custom" or len(reg.src_points) != 4:
+            return
+        uv = source_to_uv(reg.src_points, ix, iy)
+        if uv is None:
+            return
+        u0, v0, u1, v1 = reg.export_rect
+        u, v = uv
+        gap = 0.01
+        if idx in (0, 3):
+            u0 = min(u, u1 - gap)
+        else:
+            u1 = max(u, u0 + gap)
+        if idx in (0, 1):
+            v0 = min(v, v1 - gap)
+        else:
+            v1 = max(v, v0 + gap)
+        reg.export_rect = [u0, v0, u1, v1]
+        self._set_export_vars(reg.export_rect)
+        self._suppress_overlay_redraw = True
+        try:
+            self._refresh_region_tree()
+            self._refresh_summary_labels()
+        finally:
+            self._suppress_overlay_redraw = False
 
     def _sync_canvas_regions(self) -> None:
         data = []
@@ -1136,6 +1389,7 @@ class RectifierApp(tk.Tk):
                 }
             )
         self.src_canvas.set_regions_state(data, self.active_region_idx)
+        self._refresh_export_overlay()
 
     def _refresh_region_tree(self) -> None:
         prev_updating = self._updating_ui
@@ -1458,8 +1712,12 @@ class RectifierApp(tk.Tk):
                 self.pt_vars[i][0].set("")
                 self.pt_vars[i][1].set("")
         self._updating_ui = False
-        self._refresh_region_tree()
-        self._refresh_summary_labels()
+        self._suppress_overlay_redraw = True
+        try:
+            self._refresh_region_tree()
+            self._refresh_summary_labels()
+        finally:
+            self._suppress_overlay_redraw = False
 
     def _apply_point_entries(self, _event=None):
         if self._updating_ui:
@@ -1624,10 +1882,12 @@ class RectifierApp(tk.Tk):
                 )
                 self.var_geom_summary.set(
                     f"[{reg.name}] 输出: {geom['out_w']} × {geom['out_h']} px{scale_txt}"
+                    + (" | 导出区域: 自定义" if reg.export_mode == "custom" else "")
                 )
             except Exception as exc:
                 self.var_geom_summary.set(f"[{reg.name}] 参数提示: {exc}")
 
+        self._refresh_export_overlay(redraw=not self._suppress_overlay_redraw)
         enabled = [r for r in cfg.regions if r.enabled]
         is_multi = len(enabled) >= 2
 
@@ -1789,7 +2049,12 @@ class RectifierApp(tk.Tk):
     def _open_output_dir(self):
         target = self.last_output_dir or self.var_out_dir.get().strip()
         if target and os.path.isdir(target):
-            os.startfile(target)
+            if sys.platform.startswith("win"):
+                os.startfile(target)  # type: ignore[attr-defined]
+            else:
+                import subprocess
+
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", target])
         else:
             messagebox.showinfo("提示", "输出目录尚不存在。")
 
@@ -1908,7 +2173,51 @@ class RectifierApp(tk.Tk):
         messagebox.showerror("导出出错", str(exc))
 
 
+def _selftest() -> int:
+    """Headless smoke test (CI on the packaged exe). Result goes to stdout and, if set, $RECTIFIER_SELFTEST_LOG."""
+    try:
+        code, msg = _selftest_impl()
+    except Exception as exc:  # never raise: a windowed exe would pop up a blocking error dialog
+        code, msg = 1, f"SELFTEST FAIL: {type(exc).__name__}: {exc}"
+    print(msg)
+    log = os.environ.get("RECTIFIER_SELFTEST_LOG")
+    if log:
+        Path(log).write_text(msg + "\n", encoding="utf-8")
+    return code
+
+
+def _selftest_impl() -> tuple[int, str]:
+    import tempfile
+
+    from rectifier_core import MultiPlaneConfig as _Cfg, PlaneRegionConfig as _Reg, find_ffmpeg_executable
+
+    ffmpeg = find_ffmpeg_executable()
+    if not ffmpeg:
+        return 1, "SELFTEST FAIL: ffmpeg not found"
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "in.avi")
+        writer = cv2.VideoWriter(src, cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (320, 240))
+        for i in range(5):
+            frame = np.full((240, 320, 3), 40 + 20 * i, np.uint8)
+            cv2.rectangle(frame, (100, 80), (220, 180), (255, 255, 255), -1)
+            writer.write(frame)
+        writer.release()
+        reg = _Reg(
+            src_points=[[100, 80], [220, 80], [220, 180], [100, 180]],
+            size_mode="pixels", pixel_width=120, pixel_height=100,
+            export_mode="custom", export_rect=[-0.5, -0.5, 1.5, 1.5],
+        )
+        cfg = _Cfg(regions=[reg], end_frame=4, export_images=True, export_video=True, video_codec="raw_avi")
+        res = export_multi_plane(src, os.path.join(tmp, "out"), cfg)
+        ok = res["written_frames"] == 5 and (res["out_w"], res["out_h"]) == (240, 200)
+        ok = ok and bool(res["video_path"]) and os.path.getsize(res["video_path"]) > 0
+        msg = f"SELFTEST {'OK' if ok else 'FAIL'}: {res['written_frames']} frames, {res['out_w']}x{res['out_h']}"
+        return (0 if ok else 1), msg
+
+
 def main():
+    if "--selftest" in sys.argv:
+        sys.exit(_selftest())
     _enable_windows_dpi_awareness()
     app = RectifierApp()
     app.mainloop()

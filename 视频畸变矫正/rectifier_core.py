@@ -122,6 +122,15 @@ class PlaneRegionConfig:
     margin_left_pct: float = 0.0
     margin_right_pct: float = 0.0
 
+    # Export region (independent of the calibration quad).
+    #   "calib":  export area = calibration rectangle (+ optional non-negative margins above)
+    #   "custom": export area = export_rect, a rectangle in the *rectified plane*, expressed in
+    #             units of the calibration rectangle: [u0, v0, u1, v1] where the calibration
+    #             rectangle is [0, 0, 1, 1]. Values <0 or >1 reach outside the calibration
+    #             rectangle (e.g. the whole floor around an A4 sheet); values inside crop it.
+    export_mode: str = "calib"
+    export_rect: list[float] = field(default_factory=lambda: [0.0, 0.0, 1.0, 1.0])
+
     def to_dict(self) -> dict:
         return asdict(self)
 
@@ -386,6 +395,141 @@ def estimate_native_density(
     return round(float(density), 3)
 
 
+def resolve_export_rect_uv(config: RectificationConfig | PlaneRegionConfig) -> list[float]:
+    """Return the export rectangle [u0, v0, u1, v1] in calibration-rectangle units (calib rect = 0..1)."""
+    if getattr(config, "export_mode", "calib") == "custom":
+        rect = getattr(config, "export_rect", None) or [0.0, 0.0, 1.0, 1.0]
+        if len(rect) != 4:
+            raise ValueError("导出区域参数无效。")
+        u0, v0, u1, v1 = (float(x) for x in rect)
+        if not all(math.isfinite(x) for x in (u0, v0, u1, v1)):
+            raise ValueError("导出区域参数无效。")
+        if u1 - u0 <= 1e-6 or v1 - v0 <= 1e-6:
+            raise ValueError("导出区域的宽、高必须大于 0（请检查 左<右、上<下）。")
+        return [u0, v0, u1, v1]
+    return [
+        -max(0.0, float(config.margin_left_pct)) / 100.0,
+        -max(0.0, float(config.margin_top_pct)) / 100.0,
+        1.0 + max(0.0, float(config.margin_right_pct)) / 100.0,
+        1.0 + max(0.0, float(config.margin_bottom_pct)) / 100.0,
+    ]
+
+
+def _resolve_rect_size(config: RectificationConfig | PlaneRegionConfig) -> Tuple[float, float, Optional[float]]:
+    """Pixel size (w, h) of the calibration rectangle in the rectified image, plus unit-per-pixel."""
+    if config.size_mode == "physical":
+        if config.physical_width <= 0 or config.physical_height <= 0 or config.pixels_per_unit <= 0:
+            raise ValueError("物理尺寸和比例尺必须大于 0。")
+        rect_w = float(config.physical_width) * float(config.pixels_per_unit)
+        rect_h = float(config.physical_height) * float(config.pixels_per_unit)
+        return rect_w, rect_h, 1.0 / float(config.pixels_per_unit)
+    if config.size_mode == "ratio":
+        if config.ratio_w <= 0 or config.ratio_h <= 0 or config.ratio_ref_pixels <= 0:
+            raise ValueError("自定义比例与基准像素必须大于 0。")
+        if config.ratio_ref_axis == "width":
+            rect_w = float(config.ratio_ref_pixels)
+            rect_h = rect_w * (float(config.ratio_h) / float(config.ratio_w))
+        else:
+            rect_h = float(config.ratio_ref_pixels)
+            rect_w = rect_h * (float(config.ratio_w) / float(config.ratio_h))
+        return rect_w, rect_h, None
+    if config.size_mode == "pixels":
+        if config.pixel_width <= 0 or config.pixel_height <= 0:
+            raise ValueError("目标像素宽高必须大于 0。")
+        return float(config.pixel_width), float(config.pixel_height), None
+    raise ValueError(f"未知的尺寸模式: {config.size_mode}")
+
+
+def _project_with_validity(
+    Hm: np.ndarray, pts: np.ndarray, ref_pt: Sequence[float]
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Apply homography to Nx2 points; flag points on the far side of the vanishing line."""
+    pts = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+    ones = np.ones((pts.shape[0], 1))
+    hom = np.hstack([pts, ones]) @ Hm.T
+    w = hom[:, 2]
+    w_ref = float(Hm[2, 0] * ref_pt[0] + Hm[2, 1] * ref_pt[1] + Hm[2, 2])
+    valid = (w * w_ref > 1e-12) & (np.abs(w) > 1e-9)
+    safe_w = np.where(valid, w, 1.0)
+    xy = hom[:, :2] / safe_w[:, None]
+    return xy, valid
+
+
+def _calib_homographies(src_points: Sequence[Sequence[float]]) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (src->uv, uv->src) homographies where the calibration quad maps to the unit square."""
+    quad = np.array(src_points, dtype=np.float32)
+    unit_sq = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32)
+    g_uv2src = cv2.getPerspectiveTransform(unit_sq, quad)
+    g_src2uv = cv2.getPerspectiveTransform(quad, unit_sq)
+    return g_src2uv.astype(np.float64), g_uv2src.astype(np.float64)
+
+
+def source_to_uv(
+    src_points: Sequence[Sequence[float]], x: float, y: float
+) -> Optional[Tuple[float, float]]:
+    """Map a source-image pixel to calibration-rectangle units (None if beyond the vanishing line)."""
+    g_src2uv, _ = _calib_homographies(src_points)
+    centroid = np.mean(np.array(src_points, dtype=np.float64), axis=0)
+    xy, ok = _project_with_validity(g_src2uv, np.array([[x, y]]), centroid)
+    if not ok[0]:
+        return None
+    return float(xy[0, 0]), float(xy[0, 1])
+
+
+def export_rect_corners_in_source(
+    src_points: Sequence[Sequence[float]], rect_uv: Sequence[float]
+) -> Optional[list[list[float]]]:
+    """Corners (TL, TR, BR, BL) of the export rectangle expressed in source-image pixels."""
+    if len(src_points) != 4:
+        return None
+    ok_quad, _ = validate_quad(src_points)
+    if not ok_quad:
+        return None
+    _, g_uv2src = _calib_homographies(src_points)
+    u0, v0, u1, v1 = (float(x) for x in rect_uv)
+    uv = np.array([[u0, v0], [u1, v0], [u1, v1], [u0, v1]], dtype=np.float64)
+    xy, ok = _project_with_validity(g_uv2src, uv, [0.5, 0.5])
+    if not bool(np.all(ok)):
+        return None
+    return [[float(p[0]), float(p[1])] for p in xy]
+
+
+def compute_cover_rect_uv(
+    config: RectificationConfig | PlaneRegionConfig,
+    frame_w: int,
+    frame_h: int,
+    max_side_px: int = 12000,
+) -> list[float]:
+    """Smallest export rectangle (calib units) that contains the whole visible frame on the plane."""
+    ok_quad, msg = validate_quad(config.src_points)
+    if not ok_quad:
+        raise ValueError(msg)
+    rect_w, rect_h, _ = _resolve_rect_size(config)
+    g_src2uv, _ = _calib_homographies(config.src_points)
+    centroid = np.mean(np.array(config.src_points, dtype=np.float64), axis=0)
+
+    xs = np.linspace(0.0, float(frame_w - 1), 49)
+    ys = np.linspace(0.0, float(frame_h - 1), 49)
+    gx, gy = np.meshgrid(xs, ys)
+    pts = np.stack([gx.ravel(), gy.ravel()], axis=1)
+    uv, ok = _project_with_validity(g_src2uv, pts, centroid)
+    ok &= (np.abs(uv[:, 0]) <= 80.0) & (np.abs(uv[:, 1]) <= 80.0)
+    if not bool(np.any(ok)):
+        raise ValueError("无法把整个画面映射到矫正平面，请检查锚点。")
+    uv = uv[ok]
+    u_lo, u_hi = float(uv[:, 0].min()), float(uv[:, 0].max())
+    v_lo, v_hi = float(uv[:, 1].min()), float(uv[:, 1].max())
+    # Never smaller than the calibration rectangle itself.
+    u_lo, v_lo = min(u_lo, 0.0), min(v_lo, 0.0)
+    u_hi, v_hi = max(u_hi, 1.0), max(v_hi, 1.0)
+
+    span_u = max(1.0, max_side_px / rect_w)
+    span_v = max(1.0, max_side_px / rect_h)
+    u_lo, u_hi = max(u_lo, 0.5 - span_u / 2.0), min(u_hi, 0.5 + span_u / 2.0)
+    v_lo, v_hi = max(v_lo, 0.5 - span_v / 2.0), min(v_hi, 0.5 + span_v / 2.0)
+    return [round(u_lo, 4), round(v_lo, 4), round(u_hi, 4), round(v_hi, 4)]
+
+
 def compute_output_geometry(
     config: RectificationConfig | PlaneRegionConfig,
     ensure_even_for_video: bool = False,
@@ -395,38 +539,19 @@ def compute_output_geometry(
     if not valid:
         raise ValueError(msg)
 
-    if config.size_mode == "physical":
-        if config.physical_width <= 0 or config.physical_height <= 0 or config.pixels_per_unit <= 0:
-            raise ValueError("物理尺寸和比例尺必须大于 0。")
-        rect_w = float(config.physical_width) * float(config.pixels_per_unit)
-        rect_h = float(config.physical_height) * float(config.pixels_per_unit)
-        unit_per_pixel = 1.0 / float(config.pixels_per_unit)
-    elif config.size_mode == "ratio":
-        if config.ratio_w <= 0 or config.ratio_h <= 0 or config.ratio_ref_pixels <= 0:
-            raise ValueError("自定义比例与基准像素必须大于 0。")
-        if config.ratio_ref_axis == "width":
-            rect_w = float(config.ratio_ref_pixels)
-            rect_h = rect_w * (float(config.ratio_h) / float(config.ratio_w))
-        else:
-            rect_h = float(config.ratio_ref_pixels)
-            rect_w = rect_h * (float(config.ratio_w) / float(config.ratio_h))
-        unit_per_pixel = None
-    elif config.size_mode == "pixels":
-        if config.pixel_width <= 0 or config.pixel_height <= 0:
-            raise ValueError("目标像素宽高必须大于 0。")
-        rect_w = float(config.pixel_width)
-        rect_h = float(config.pixel_height)
-        unit_per_pixel = None
-    else:
-        raise ValueError(f"未知的尺寸模式: {config.size_mode}")
+    rect_w, rect_h, unit_per_pixel = _resolve_rect_size(config)
 
-    margin_l = rect_w * max(0.0, float(config.margin_left_pct)) / 100.0
-    margin_r = rect_w * max(0.0, float(config.margin_right_pct)) / 100.0
-    margin_t = rect_h * max(0.0, float(config.margin_top_pct)) / 100.0
-    margin_b = rect_h * max(0.0, float(config.margin_bottom_pct)) / 100.0
+    # Export rectangle in calibration-rectangle units (calib rect = 0..1); may extend beyond or crop it.
+    u0, v0, u1, v1 = resolve_export_rect_uv(config)
+    margin_l = -u0 * rect_w
+    margin_t = -v0 * rect_h
+    total_w = (u1 - u0) * rect_w
+    total_h = (v1 - v0) * rect_h
+    if total_w > 40000 or total_h > 40000:
+        raise ValueError(f"输出尺寸过大 ({int(total_w)}×{int(total_h)})，请缩小导出区域或调低像素密度。")
 
-    out_w = max(2, int(round(rect_w + margin_l + margin_r)))
-    out_h = max(2, int(round(rect_h + margin_t + margin_b)))
+    out_w = max(2, int(round(total_w)))
+    out_h = max(2, int(round(total_h)))
 
     if ensure_even_for_video:
         if out_w % 2 != 0:
@@ -456,6 +581,7 @@ def compute_output_geometry(
         "dst_quad": dst_quad,
         "rect_w": rect_w,
         "rect_h": rect_h,
+        "export_rect_uv": [u0, v0, u1, v1],
         "out_w": out_w,
         "out_h": out_h,
         "unit_per_pixel": unit_per_pixel,
@@ -1091,6 +1217,8 @@ def export_multi_plane(
                 "name": r.name,
                 "output_resolution": [g["out_w"], g["out_h"]],
                 "rect_inner_size_px": [round(g["rect_w"], 3), round(g["rect_h"], 3)],
+                "export_mode": r.export_mode,
+                "export_rect_uv_of_calibration_rect": g["export_rect_uv"],
                 "src_points_tl_tr_br_bl": r.src_points,
                 "dst_points_tl_tr_br_bl": g["dst_quad"].tolist(),
                 "homography_matrix": g["H"].tolist(),
