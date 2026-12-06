@@ -197,9 +197,13 @@ def _selftest_impl() -> tuple[int, str]:
 
         ref_lin = rectify_frame(calib_img, geom["H"], geom["out_w"], geom["out_h"], "linear", False)
         remap_lin = rectify_frame_with_plan(calib_img, plan, "linear", False)
-        max_lin_diff = int(np.max(np.abs(ref_lin[interior].astype(np.int16) - remap_lin[interior].astype(np.int16))))
-        if max_lin_diff > 2:
-            return 1, f"SELFTEST FAIL: linear remap vs warpPerspective max_lin_diff={max_lin_diff} > 2"
+        lin_diffs = np.abs(ref_lin[interior].astype(np.int16) - remap_lin[interior].astype(np.int16))
+        max_lin_diff = int(np.max(lin_diffs))
+        mean_lin_diff = float(np.mean(lin_diffs))
+        # Independent coordinate rounding can differ by one 1/32-pixel interpolation
+        # step per axis: at full contrast this is at most 2 * 255 / 32 ~= 16.
+        if mean_lin_diff > 0.5 or max_lin_diff > 16:
+            return 1, f"SELFTEST FAIL: linear remap vs warpPerspective mean_diff={mean_lin_diff:.3f}, max_diff={max_lin_diff}"
 
         ref_warp = rectify_frame(calib_img, geom["H"], geom["out_w"], geom["out_h"], "cubic", False)
         remap_out = rectify_frame_with_plan(calib_img, plan, "cubic", False)
