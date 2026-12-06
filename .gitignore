@@ -4,3 +4,10 @@ __pycache__/
 .idea/
 .vscode/
 *_rectified/
+
+.venv/
+venv/
+build/
+dist/
+*.spec
+!视频畸变矫正/ChuteRectifier.spec
