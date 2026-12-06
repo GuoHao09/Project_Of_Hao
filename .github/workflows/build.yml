@@ -65,9 +65,9 @@ jobs:
           export QT_QPA_PLATFORM=offscreen
           rm -f "$RECTIFIER_SELFTEST_LOG"
           if [ "$RUNNER_OS" = "Linux" ]; then
-            xvfb-run -a ./dist/${{ matrix.exe }} --selftest &
+            xvfb-run -a ./dist/ChuteRectifier/${{ matrix.exe }} --selftest &
           else
-            ./dist/${{ matrix.exe }} --selftest &
+            ./dist/ChuteRectifier/${{ matrix.exe }} --selftest &
           fi
           for i in $(seq 1 90); do
             [ -s "$RECTIFIER_SELFTEST_LOG" ] && break
@@ -79,18 +79,20 @@ jobs:
       - name: Package
         shell: bash
         run: |
+          rm -rf package ChuteRectifier-${{ matrix.os_name }}.zip
           mkdir -p package
-          cp dist/${{ matrix.exe }} package/
-          cp 使用说明.md requirements.txt package/
+          cp -RPp dist/ChuteRectifier package/ChuteRectifier
+          cp 使用说明.md requirements.txt package/ChuteRectifier/
           cd package
           if [ "$RUNNER_OS" = "Windows" ]; then
-            7z a ../ChuteRectifier-${{ matrix.os_name }}.zip . > /dev/null
+            7z a ../ChuteRectifier-${{ matrix.os_name }}.zip ChuteRectifier > /dev/null
           else
-            chmod +x ${{ matrix.exe }}
-            zip -r ../ChuteRectifier-${{ matrix.os_name }}.zip . > /dev/null
+            chmod +x ChuteRectifier/${{ matrix.exe }}
+            zip -ry ../ChuteRectifier-${{ matrix.os_name }}.zip ChuteRectifier > /dev/null
           fi
           cd ..
-          ls -lh dist/${{ matrix.exe }} ChuteRectifier-${{ matrix.os_name }}.zip
+          du -sh dist/ChuteRectifier
+          ls -lh ChuteRectifier-${{ matrix.os_name }}.zip
 
       - uses: actions/upload-artifact@v4
         with:

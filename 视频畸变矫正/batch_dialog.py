@@ -101,9 +101,23 @@ class BatchExportDialog(QDialog):
             fmt_parts.append(f"视频({self.base_config.video_codec})")
         ref_txt = f" | 标定基准分辨率: {self.ref_resolution[0]}×{self.ref_resolution[1]}" if self.ref_resolution else ""
         stab_txt = f" | 已启用稳像({self.base_config.stabilize_motion})" if self.base_config.stabilize_enabled else ""
+        prep_parts = []
+        if self.base_config.bg_sub_enabled:
+            if self.base_config.bg_sub_mode == "single_frame":
+                src_desc = f"第{self.base_config.bg_sub_frame}帧"
+            elif self.base_config.bg_sub_mode == "median_start_n":
+                src_desc = f"起始前{self.base_config.bg_sub_median_n}帧中值"
+            else:
+                src_desc = f"前{self.base_config.bg_sub_median_n}帧中值"
+            prep_parts.append(f"背景扣除({src_desc}/{self.base_config.bg_sub_method})")
+        if self.base_config.clahe_enabled:
+            prep_parts.append(
+                f"CLAHE({self.base_config.clahe_clip_limit:.1f},{self.base_config.clahe_tile_grid}×{self.base_config.clahe_tile_grid})"
+            )
+        prep_txt = f" | {' + '.join(prep_parts)}" if prep_parts else ""
         lbl_summary = QLabel(
             f"当前复用标定配置：{len(enabled)} 个启用区域 [{reg_names}] | "
-            f"输出格式：{' + '.join(fmt_parts) or '未选'}{ref_txt}{stab_txt}（支持直接拖入多个视频文件）"
+            f"输出格式：{' + '.join(fmt_parts) or '未选'}{ref_txt}{stab_txt}{prep_txt}（支持直接拖入多个视频文件）"
         )
         lbl_summary.setWordWrap(True)
         root.addWidget(lbl_summary)
