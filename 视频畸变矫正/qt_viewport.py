@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
@@ -27,6 +28,10 @@ class ImageViewport(QWidget):
 
     pointsChanged = Signal(list)
     exportCornerChanged = Signal(int, float, float)  # corner idx, image x, image y
+    interactionStarted = Signal()
+    interactionFinished = Signal()
+    selectedPointChanged = Signal(int)  # -1 when none
+    stabRoisChanged = Signal(list)
 
     def __init__(self, parent=None, interactive_points: bool = False, empty_hint: str = ""):
         super().__init__(parent)
@@ -43,11 +48,27 @@ class ImageViewport(QWidget):
         self.active_region_idx: int = 0
         self.points: list[list[float]] = []
         self.export_quad: Optional[list[list[float]]] = None  # TL, TR, BR, BL in source pixels
+        self.selected_pt_idx: Optional[int] = None
+
+        # Stabilization static background ROIs ([x0, y0, x1, y1] in source pixels)
+        self.stab_rois: list[list[float]] = []
+        self.show_stab_rois: bool = False
+        self.drawing_stab_roi: bool = False
+        self._drag_stab_roi_start: Optional[tuple[float, float]] = None
+        self._drag_stab_roi_cur: Optional[tuple[float, float]] = None
 
         # Preview-canvas overlay state
         self.preview_inner_quad: Optional[np.ndarray] = None
         self.seam_lines: list[tuple[str, float]] = []
         self.region_boxes: list[tuple[str, int, int, int, int, str]] = []
+
+        # Preview physical measurement ruler
+        self.ruler_enabled: bool = False
+        self.ruler_points: Optional[tuple[tuple[float, float], tuple[float, float]]] = None
+        self._dragging_ruler: bool = False
+        self._ruler_start_canvas: Optional[tuple[float, float]] = None
+        self.ruler_unit_per_pixel: Optional[float] = None
+        self.ruler_unit: Optional[str] = None
 
         self.show_grid = True
         self.show_magnifier = interactive_points
@@ -60,16 +81,24 @@ class ImageViewport(QWidget):
         self._pan_last: Optional[tuple[float, float]] = None
         self._drag_pt_idx: Optional[int] = None
         self._drag_export_idx: Optional[int] = None
+        self._active_interaction: bool = False
         self._hover_img_xy: Optional[tuple[float, float]] = None
+        self._hover_canvas_xy: Optional[tuple[float, float]] = None
 
     # ---------- state setters ----------
 
-    def set_image_bgr(self, frame_bgr: np.ndarray, reset_view: bool = False) -> None:
+    def set_image_bgr(
+        self,
+        frame_bgr: np.ndarray,
+        reset_view: bool = False,
+        reset_if_size_changed: bool = False,
+    ) -> None:
+        old_size = self.frame_rgb.shape[:2] if self.frame_rgb is not None else None
         code = cv2.COLOR_GRAY2RGB if frame_bgr.ndim == 2 else cv2.COLOR_BGR2RGB
         self.frame_rgb = np.ascontiguousarray(cv2.cvtColor(frame_bgr, code))
         h, w = self.frame_rgb.shape[:2]
         self._qimg = QImage(self.frame_rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
-        if reset_view:
+        if reset_view or (reset_if_size_changed and old_size != (h, w)):
             self.fit_to_view()
         else:
             self.update()
@@ -84,12 +113,69 @@ class ImageViewport(QWidget):
             self.points = [[float(p[0]), float(p[1])] for p in regions_data[self.active_region_idx]["points"]]
         else:
             self.points = []
+        if self.selected_pt_idx is not None and not (0 <= self.selected_pt_idx < len(self.points)):
+            self.selected_pt_idx = None
+            self.selectedPointChanged.emit(-1)
         self.update()
 
     def set_points(self, points: list[list[float]]) -> None:
         self.points = [[float(p[0]), float(p[1])] for p in points]
         if 0 <= self.active_region_idx < len(self.all_regions):
             self.all_regions[self.active_region_idx]["points"] = self.points
+        if self.selected_pt_idx is not None and not (0 <= self.selected_pt_idx < len(self.points)):
+            self.selected_pt_idx = None
+            self.selectedPointChanged.emit(-1)
+        self.update()
+
+    def clear_selected_point(self) -> None:
+        if self.selected_pt_idx is not None:
+            self.selected_pt_idx = None
+            self.selectedPointChanged.emit(-1)
+            self.update()
+
+    def nudge_selected_point(self, dx: float, dy: float) -> bool:
+        if not self.interactive_points or self.selected_pt_idx is None:
+            return False
+        if not (0 <= self.selected_pt_idx < len(self.points)):
+            return False
+        px, py = self.points[self.selected_pt_idx]
+        nx, ny = self._clamp_img_xy(px + dx, py + dy)
+        nx, ny = round(nx, 2), round(ny, 2)
+        self.points[self.selected_pt_idx] = [nx, ny]
+        self._sync_active_points()
+        self._hover_img_xy = (nx, ny)
+        self._hover_canvas_xy = self.img_to_canvas(nx, ny)
+        self.pointsChanged.emit(self.points)
+        self.update()
+        return True
+
+    def set_ruler_enabled(self, enabled: bool) -> None:
+        self.ruler_enabled = bool(enabled)
+        if not self.ruler_enabled:
+            self._dragging_ruler = False
+            self.unsetCursor()
+        self.update()
+
+    def set_ruler_scale(self, unit_per_pixel: Optional[float], unit: Optional[str]) -> None:
+        self.ruler_unit_per_pixel = unit_per_pixel
+        self.ruler_unit = unit
+        self.update()
+
+    def clear_ruler(self) -> None:
+        self.ruler_points = None
+        self._dragging_ruler = False
+        self.update()
+
+    def set_stab_rois(self, rois: list[list[float]], show: bool = True) -> None:
+        self.stab_rois = [[float(v) for v in r] for r in rois if len(r) == 4]
+        self.show_stab_rois = bool(show)
+        self.update()
+
+    def set_drawing_stab_roi(self, enabled: bool) -> None:
+        self.drawing_stab_roi = bool(enabled)
+        if not self.drawing_stab_roi:
+            self._drag_stab_roi_start = None
+            self._drag_stab_roi_cur = None
         self.update()
 
     # ---------- view transform ----------
@@ -189,44 +275,102 @@ class ImageViewport(QWidget):
         x, y = e.position().x(), e.position().y()
         btn = e.button()
         pan_btn = btn in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton)
-        if pan_btn or (btn == Qt.MouseButton.LeftButton and not self.interactive_points):
+        if pan_btn:
+            self._pan_last = (x, y)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return
+        if btn == Qt.MouseButton.LeftButton and not self.interactive_points:
+            if self.ruler_enabled and self.frame_rgb is not None:
+                ix, iy = self._clamp_img_xy(*self.canvas_to_img(x, y))
+                self._dragging_ruler = True
+                self._ruler_start_canvas = (x, y)
+                self.ruler_points = ((ix, iy), (ix, iy))
+                self.update()
+                return
             self._pan_last = (x, y)
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
         if btn != Qt.MouseButton.LeftButton or self.frame_rgb is None:
             return
 
+        if self.drawing_stab_roi:
+            ix, iy = self._clamp_img_xy(*self.canvas_to_img(x, y))
+            self._drag_stab_roi_start = (ix, iy)
+            self._drag_stab_roi_cur = (ix, iy)
+            self.update()
+            return
+
         kind, hit = self._pick_handle(x, y)
         if kind == "export":
+            self.interactionStarted.emit()
+            self._active_interaction = True
             self._drag_export_idx = hit
             return
         if kind == "anchor" and hit is not None:
+            self.interactionStarted.emit()
+            self._active_interaction = True
             self._drag_pt_idx = hit
+            self.selected_pt_idx = hit
+            self.selectedPointChanged.emit(hit)
             self._hover_img_xy = (self.points[hit][0], self.points[hit][1])
+            self._hover_canvas_xy = (x, y)
             self.update()
             return
         if len(self.points) < 4:
             ix, iy = self.canvas_to_img(x, y)
             ih, iw = self.frame_rgb.shape[:2]
             if 0 <= ix <= iw and 0 <= iy <= ih:
+                self.interactionStarted.emit()
+                self._active_interaction = True
                 ix, iy = self._snap_to_other_region_point(x, y, ix, iy)
                 ix, iy = self._clamp_img_xy(ix, iy)
                 self.points.append([round(ix, 2), round(iy, 2)])
                 self._sync_active_points()
-                self._drag_pt_idx = len(self.points) - 1
+                idx = len(self.points) - 1
+                self._drag_pt_idx = idx
+                self.selected_pt_idx = idx
+                self.selectedPointChanged.emit(idx)
                 self._hover_img_xy = (ix, iy)
+                self._hover_canvas_xy = (x, y)
                 self.pointsChanged.emit(self.points)
                 self.update()
+                return
+        if self.selected_pt_idx is not None:
+            self.selected_pt_idx = None
+            self.selectedPointChanged.emit(-1)
+            self.update()
 
     def mouseMoveEvent(self, e):
         x, y = e.position().x(), e.position().y()
+        self._hover_canvas_xy = (x, y)
         if self._pan_last is not None:
             self.offset_x += x - self._pan_last[0]
             self.offset_y += y - self._pan_last[1]
             self._pan_last = (x, y)
             self.update()
             return
-        if self.frame_rgb is None or not self.interactive_points:
+        if self.frame_rgb is None:
+            return
+        if not self.interactive_points:
+            if self._dragging_ruler and self.ruler_points is not None:
+                ix, iy = self._clamp_img_xy(*self.canvas_to_img(x, y))
+                self.ruler_points = (self.ruler_points[0], (ix, iy))
+                self.update()
+                return
+            if self.ruler_enabled:
+                ix, iy = self.canvas_to_img(x, y)
+                ih, iw = self.frame_rgb.shape[:2]
+                if 0 <= ix < iw and 0 <= iy < ih:
+                    self.setCursor(Qt.CursorShape.CrossCursor)
+                else:
+                    self.unsetCursor()
+            return
+
+        if self._drag_stab_roi_start is not None:
+            ix, iy = self._clamp_img_xy(*self.canvas_to_img(x, y))
+            self._drag_stab_roi_cur = (ix, iy)
+            self._hover_img_xy = (ix, iy)
+            self.update()
             return
 
         if self._drag_export_idx is not None:
@@ -252,7 +396,9 @@ class ImageViewport(QWidget):
         kind, _ = self._pick_handle(x, y)
         inside = 0 <= ix < iw and 0 <= iy < ih
         self._hover_img_xy = (ix, iy) if inside else None
-        if kind:
+        if self.drawing_stab_roi and inside:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        elif kind:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         elif inside:
             self.setCursor(Qt.CursorShape.CrossCursor)
@@ -262,13 +408,40 @@ class ImageViewport(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, e):
+        if self._drag_stab_roi_start is not None and self._drag_stab_roi_cur is not None:
+            x0, y0 = self._drag_stab_roi_start
+            x1, y1 = self._drag_stab_roi_cur
+            rx0, rx1 = round(min(x0, x1), 1), round(max(x0, x1), 1)
+            ry0, ry1 = round(min(y0, y1), 1), round(max(y0, y1), 1)
+            self._drag_stab_roi_start = None
+            self._drag_stab_roi_cur = None
+            if (rx1 - rx0) >= 8.0 and (ry1 - ry0) >= 8.0:
+                self.stab_rois.append([rx0, ry0, rx1, ry1])
+                self.stabRoisChanged.emit([list(r) for r in self.stab_rois])
+            self.update()
+        if self._dragging_ruler:
+            if self._ruler_start_canvas is not None:
+                dx = e.position().x() - self._ruler_start_canvas[0]
+                dy = e.position().y() - self._ruler_start_canvas[1]
+                if (dx * dx + dy * dy) ** 0.5 < 2.0:
+                    self.ruler_points = None
+            self._dragging_ruler = False
+            self._ruler_start_canvas = None
+            self.update()
         self._pan_last = None
         self._drag_pt_idx = None
         self._drag_export_idx = None
-        self.unsetCursor()
+        if self._active_interaction:
+            self._active_interaction = False
+            self.interactionFinished.emit()
+        if not self.interactive_points and self.ruler_enabled:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.unsetCursor()
 
     def leaveEvent(self, e):
         self._hover_img_xy = None
+        self._hover_canvas_xy = None
         self.update()
 
     def wheelEvent(self, e):
@@ -346,11 +519,29 @@ class ImageViewport(QWidget):
         if self.interactive_points:
             self._draw_all_regions_overlay(p)
             self._draw_export_overlay(p)
+            if self.show_stab_rois or self.drawing_stab_roi:
+                self._draw_stab_rois_overlay(p)
             if self.show_magnifier and self._hover_img_xy is not None:
                 self._draw_magnifier(p)
         else:
             self._draw_preview_overlay(p)
         p.end()
+
+    def _draw_stab_rois_overlay(self, p: QPainter) -> None:
+        boxes = list(self.stab_rois)
+        if self._drag_stab_roi_start is not None and self._drag_stab_roi_cur is not None:
+            x0, y0 = self._drag_stab_roi_start
+            x1, y1 = self._drag_stab_roi_cur
+            boxes.append([min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)])
+        for idx, (x0, y0, x1, y1) in enumerate(boxes):
+            cx0, cy0 = self.img_to_canvas(x0, y0)
+            cx1, cy1 = self.img_to_canvas(x1, y1)
+            p.setPen(self._pen("#26c6da", 2, (6, 4)))
+            p.setBrush(QColor(38, 198, 218, 45))
+            p.drawRect(QRectF(cx0, cy0, cx1 - cx0, cy1 - cy0))
+            is_temp = self._drag_stab_roi_start is not None and idx == len(boxes) - 1
+            lbl = "框选中..." if is_temp else f"稳像静止区 {idx + 1}"
+            self._label(p, lbl, cx0 + 6, cy0 + 12, "#80deea", "w", 9)
 
     def _draw_all_regions_overlay(self, p: QPainter) -> None:
         # 1. inactive regions (dashed outline + label)
@@ -410,6 +601,10 @@ class ImageViewport(QWidget):
 
         for idx, (sx, sy) in enumerate(canvas_pts):
             color = POINT_COLORS[idx % len(POINT_COLORS)]
+            if idx == self.selected_pt_idx:
+                p.setPen(self._pen("#ffffff", 2, (4, 3)))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPointF(sx, sy), 11, 11)
             p.setPen(self._pen("#ffffff", 2))
             p.setBrush(QColor(color))
             p.drawEllipse(QPointF(sx, sy), 7, 7)
@@ -465,6 +660,42 @@ class ImageViewport(QWidget):
                 self._line(p, a, b, "#ff4d4f", 2, (8, 4))
                 self._label(p, f"转折拼接线 y={int(coord)}", a[0] + 10, a[1] - 10, "#ff4d4f", "w", 9)
 
+        if self.ruler_points is not None:
+            (x0, y0), (x1, y1) = self.ruler_points
+            ca = self.img_to_canvas(x0, y0)
+            cb = self.img_to_canvas(x1, y1)
+            self._line(p, ca, cb, "#000000", 4)
+            self._line(p, ca, cb, "#ffeb3b", 2)
+            for cx, cy in (ca, cb):
+                p.setPen(self._pen("#000000", 1.5))
+                p.setBrush(QColor("#ffeb3b"))
+                p.drawEllipse(QPointF(cx, cy), 4.5, 4.5)
+            dx_px = x1 - x0
+            dy_px = y1 - y0
+            dist_px = math.hypot(dx_px, dy_px)
+            angle_deg = math.degrees(math.atan2(-dy_px, dx_px))
+            lines = [f"L = {dist_px:.1f} px  (θ = {angle_deg:.1f}°)"]
+            if self.ruler_unit_per_pixel is not None and self.ruler_unit:
+                upp = self.ruler_unit_per_pixel
+                u = self.ruler_unit
+                lines.append(f"{dist_px * upp:.2f} {u}  (ΔX={abs(dx_px) * upp:.1f}, ΔY={abs(dy_px) * upp:.1f} {u})")
+            font = QFont("Consolas", 9)
+            font.setBold(True)
+            p.setFont(font)
+            fm = QFontMetrics(font)
+            bw = max(fm.horizontalAdvance(t) for t in lines) + 14
+            bh = fm.height() * len(lines) + 10
+            mx, my = (ca[0] + cb[0]) / 2.0 + 10, (ca[1] + cb[1]) / 2.0 - bh - 6
+            mx = max(6.0, min(mx, max(6.0, self.width() - bw - 6)))
+            my = max(6.0, min(my, max(6.0, self.height() - bh - 6)))
+            box = QRectF(mx, my, bw, bh)
+            p.setPen(self._pen("#ffeb3b", 1))
+            p.setBrush(QColor(18, 18, 18, 210))
+            p.drawRoundedRect(box, 5, 5)
+            p.setPen(QColor("#fff59d"))
+            for i, txt in enumerate(lines):
+                p.drawText(QPointF(mx + 7, my + 5 + fm.ascent() + i * fm.height()), txt)
+
     def _draw_magnifier(self, p: QPainter) -> None:
         if self.frame_rgb is None or self._hover_img_xy is None:
             return
@@ -486,13 +717,21 @@ class ImageViewport(QWidget):
         qpatch = QImage(patch.data, patch.shape[1], patch.shape[0], 3 * patch.shape[1], QImage.Format.Format_RGB888).copy()
 
         lx, ly = cw - size - 14, 14
+        if self._hover_canvas_xy is not None:
+            hcx, hcy = self._hover_canvas_xy
+            if hcx > cw - size - 40 and hcy < size + 54:
+                lx, ly = 14, 14
         p.save()
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         p.drawImage(QRectF(lx, ly, size, size), qpatch)
         p.restore()
-        mid = size / 2.0
-        self._line(p, (lx + mid, ly), (lx + mid, ly + size), "#ff5050", 1)
-        self._line(p, (lx, ly + mid), (lx + size, ly + mid), "#ff5050", 1)
+        cell = size / float(2 * half + 1)
+        frac_x = ix - cx_i
+        frac_y = iy - cy_i
+        cross_x = lx + (half + 0.5 + frac_x) * cell
+        cross_y = ly + (half + 0.5 + frac_y) * cell
+        self._line(p, (cross_x, ly), (cross_x, ly + size), "#ff5050", 1)
+        self._line(p, (lx, cross_y), (lx + size, cross_y), "#ff5050", 1)
         p.setPen(self._pen("#ffffff", 2))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(QRectF(lx, ly, size, size))
@@ -503,4 +742,4 @@ class ImageViewport(QWidget):
         font.setBold(True)
         p.setFont(font)
         p.setPen(QColor("#00ff88"))
-        p.drawText(QRectF(lx, ly + size, size, 24), int(Qt.AlignmentFlag.AlignCenter), f"X: {ix:.1f}   Y: {iy:.1f}")
+        p.drawText(QRectF(lx, ly + size, size, 24), int(Qt.AlignmentFlag.AlignCenter), f"X: {ix:.2f}   Y: {iy:.2f}")

@@ -2,15 +2,66 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import os
 import sys
 from pathlib import Path
+from typing import Optional
 
 # Ensure sibling modules resolve regardless of cwd, then verify/install dependencies BEFORE importing PySide6/cv2/numpy.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dependency_check import ensure_dependencies  # noqa: E402
 
 ensure_dependencies()
+
+
+def _run_cli(cli_args: list[str]) -> int:
+    """Headless batch rectification mode without initializing Qt."""
+    parser = argparse.ArgumentParser(prog="ChuteRectifier", description="斜槽视频透视畸变矫正批处理模式")
+    parser.add_argument("--config", required=True, help="标定配置 JSON 文件路径")
+    parser.add_argument("--input", required=True, nargs="+", help="一个或多个待矫正视频路径")
+    parser.add_argument("--output", required=True, help="输出目录")
+    parser.add_argument("--start", type=int, default=None, help="覆盖起始帧 (可选)")
+    parser.add_argument("--end", type=int, default=None, help="覆盖结束帧 (可选)")
+    parser.add_argument("--step", type=int, default=None, help="覆盖帧步长 (可选)")
+    args = parser.parse_args(cli_args)
+
+    from rectifier_core import MultiPlaneConfig, export_multi_plane, probe_video
+
+    cfg_path = Path(args.config)
+    if not cfg_path.is_file():
+        print(f"CLI ERROR: 配置文件不存在: {cfg_path}", file=sys.stderr)
+        return 1
+
+    base_cfg = MultiPlaneConfig.from_dict(json.loads(cfg_path.read_text(encoding="utf-8")))
+    multi_inputs = len(args.input) > 1
+    out_root = Path(args.output)
+
+    for idx, vpath in enumerate(args.input, start=1):
+        vp = Path(vpath)
+        if not vp.is_file():
+            print(f"CLI ERROR: 输入视频不存在: {vp}", file=sys.stderr)
+            return 1
+        cfg = MultiPlaneConfig.from_dict(base_cfg.to_dict())
+        info = probe_video(str(vp))
+        if args.start is not None:
+            cfg.start_frame = max(0, args.start)
+        if args.end is not None:
+            cfg.end_frame = max(cfg.start_frame, args.end)
+        elif cfg.end_frame <= 0:
+            cfg.end_frame = max(0, info.frame_count - 1)
+        if args.step is not None:
+            cfg.frame_step = max(1, args.step)
+
+        target_dir = (out_root / f"{vp.stem}_rectified") if multi_inputs else out_root
+        print(f"[{idx}/{len(args.input)}] 正在导出 {vp.name} -> {target_dir}")
+        res = export_multi_plane(str(vp), str(target_dir), cfg)
+        print(
+            f"  完成: {res['written_frames']} 帧, 耗时 {res['elapsed_sec']:.2f}s, "
+            f"标定文件: {Path(res['metadata_path']).name}"
+        )
+    return 0
 
 
 def _selftest() -> int:
@@ -35,59 +86,310 @@ def _selftest_impl() -> tuple[int, str]:
     import cv2
     import numpy as np
 
+    from batch_dialog import BatchExportDialog
     from main_window import MainWindow
-    from rectifier_core import MultiPlaneConfig, PlaneRegionConfig, export_multi_plane, find_ffmpeg_executable
+    from rectifier_core import (
+        MultiPlaneConfig,
+        PlaneRegionConfig,
+        build_rectify_plan,
+        compute_output_geometry,
+        estimate_frame_shift_px,
+        export_multi_plane,
+        find_ffmpeg_executable,
+        make_red_cyan_overlay,
+        rectify_frame,
+        rectify_frame_with_plan,
+    )
 
-    # 1. Verify Qt6 widgets, viewport rendering, and independent export-region UI logic
-    app = QApplication.instance() or QApplication(sys.argv[:1])
-    win = MainWindow()
-    synth = np.zeros((240, 320, 3), dtype=np.uint8)
-    cv2.rectangle(synth, (100, 80), (220, 180), (255, 255, 255), -1)
-    win.current_frame_bgr = synth
-    win.src_canvas.set_image_bgr(synth, reset_view=True)
-    win.regions[0].src_points = [[100, 80], [220, 80], [220, 180], [100, 180]]
-    win.regions[0].export_mode = "custom"
-    win.regions[0].export_rect = [-0.5, -0.5, 1.5, 1.5]
-    win._load_active_region_into_ui()
-    win._refresh_region_tree()
-    win._refresh_summary_labels()
-    win._refresh_region_preview(switch_tab=False)
-    pix = win.grab()
-    win.close()
-    if pix.isNull():
-        return 1, "SELFTEST FAIL: Qt window grab returned null pixmap"
-
-    # 2. Verify perspective rectification + FFmpeg lossless video export
     ffmpeg = find_ffmpeg_executable()
     if not ffmpeg:
         return 1, "SELFTEST FAIL: ffmpeg not found"
+
     with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, "in.avi")
-        writer = cv2.VideoWriter(src, cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (320, 240))
+        tmp_path = Path(tmp)
+        calib_img_path = tmp_path / "calib_board.png"
+        calib_img = np.full((240, 320, 3), 30, dtype=np.uint8)
+        cv2.rectangle(calib_img, (90, 60), (230, 190), (235, 235, 235), 2)
+        cv2.line(calib_img, (90, 60), (230, 190), (180, 220, 255), 2)
+        cv2.imencode(".png", calib_img)[1].tofile(str(calib_img_path))
+
+        exp_vid_path = tmp_path / "exp_run.avi"
+        writer = cv2.VideoWriter(str(exp_vid_path), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (320, 240))
         for i in range(5):
-            frame = np.full((240, 320, 3), 40 + 20 * i, np.uint8)
-            cv2.rectangle(frame, (100, 80), (220, 180), (255, 255, 255), -1)
+            frame = np.full((240, 320, 3), 35 + 15 * i, np.uint8)
+            cv2.rectangle(frame, (94, 62), (234, 192), (255, 255, 255), -1)
             writer.write(frame)
         writer.release()
-        reg = PlaneRegionConfig(
-            src_points=[[100, 80], [220, 80], [220, 180], [100, 180]],
+
+        # 1. Verify Qt6 UI, dual media (calib photo + experiment video), undo/redo, nudge, diff, ruler, batch dialog
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        win = MainWindow()
+        win._load_calib_ref_path(str(calib_img_path))
+        win._load_experiment_video_path(str(exp_vid_path))
+        win.regions[0].src_points = [[90.0, 60.0], [230.0, 60.0], [230.0, 190.0], [90.0, 190.0]]
+        win.regions[0].export_mode = "custom"
+        win.regions[0].export_rect = [-0.5, -0.5, 1.5, 1.5]
+        win._load_active_region_into_ui()
+        win._refresh_region_tree()
+        win._refresh_summary_labels()
+
+        # Exercise Undo / Redo + point nudge
+        win.src_canvas.selected_pt_idx = 0
+        win._push_undo_snapshot()
+        win.src_canvas.nudge_selected_point(1.5, -1.0)
+        if abs(win.regions[0].src_points[0][0] - 91.5) > 1e-4:
+            return 1, "SELFTEST FAIL: point nudge failed"
+        win._undo()
+        if abs(win.regions[0].src_points[0][0] - 90.0) > 1e-4:
+            return 1, "SELFTEST FAIL: undo failed"
+        win._redo()
+        if abs(win.regions[0].src_points[0][0] - 91.5) > 1e-4:
+            return 1, "SELFTEST FAIL: redo failed"
+        win._undo()
+
+        # Exercise diff mode & shift estimate
+        overlay = make_red_cyan_overlay(calib_img, win.current_frame_bgr)
+        shift = estimate_frame_shift_px(calib_img, win.current_frame_bgr)
+        if overlay.shape != (240, 320, 3) or shift is None:
+            return 1, "SELFTEST FAIL: red/cyan overlay or shift estimate failed"
+        diff_idx = win.cb_src_display.findData("diff")
+        win.cb_src_display.setCurrentIndex(diff_idx)
+
+        # Exercise Tab 2 preview (with stabilization toggled) + measurement ruler + Tab 3 batch dialog
+        win.chk_stabilize.setChecked(True)
+        win._refresh_region_preview(switch_tab=True)
+        win.btn_ruler.setChecked(True)
+        win.prev_canvas.ruler_points = ((10.0, 10.0), (110.0, 10.0))
+        win.prev_canvas.update()
+        pix = win.grab()
+        win.chk_stabilize.setChecked(False)
+
+        cfg_for_batch = win._validate_config_for_export()
+        if cfg_for_batch is None:
+            return 1, "SELFTEST FAIL: config validation returned None"
+        dlg = BatchExportDialog(
+            win,
+            base_config=cfg_for_batch,
+            ref_resolution=(320, 240),
+            initial_videos=[str(exp_vid_path)],
+        )
+        dlg_pix = dlg.grab()
+        dlg.close()
+        win.close()
+        if pix.isNull() or dlg_pix.isNull():
+            return 1, "SELFTEST FAIL: Qt window/dialog grab returned null pixmap"
+
+        # 2. Verify cv2.remap plan parity vs warpPerspective + int16 guard + valid_mask
+        reg_tilt = PlaneRegionConfig(
+            src_points=[[90, 55], [235, 70], [250, 190], [70, 180]],
+            size_mode="pixels",
+            pixel_width=120,
+            pixel_height=100,
+            export_mode="custom",
+            export_rect=[-0.6, -0.6, 1.6, 1.6],
+        )
+        geom = compute_output_geometry(reg_tilt)
+        plan = build_rectify_plan(geom["H"], geom["dst_quad"], 320, 240, geom["out_w"], geom["out_h"])
+        ref_warp = rectify_frame(calib_img, geom["H"], geom["out_w"], geom["out_h"], "cubic", False)
+        remap_out = rectify_frame_with_plan(calib_img, plan, "cubic", False)
+        interior = cv2.erode(plan.valid_mask, np.ones((5, 5), dtype=np.uint8)) > 0
+        if not np.any(interior) or not np.any(plan.valid_mask == 0):
+            return 1, "SELFTEST FAIL: valid_mask did not mark both interior and out-of-frame areas"
+        max_diff = int(np.max(np.abs(ref_warp[interior].astype(np.int16) - remap_out[interior].astype(np.int16))))
+        if max_diff > 2:
+            return 1, f"SELFTEST FAIL: remap vs warpPerspective interior max_diff={max_diff} > 2"
+
+        # 3. Single-plane custom export with source frame numbering + valid mask
+        reg_single = PlaneRegionConfig(
+            src_points=[[90, 60], [230, 60], [230, 190], [90, 190]],
             size_mode="pixels",
             pixel_width=120,
             pixel_height=100,
             export_mode="custom",
             export_rect=[-0.5, -0.5, 1.5, 1.5],
         )
-        cfg = MultiPlaneConfig(regions=[reg], end_frame=4, export_images=True, export_video=True, video_codec="raw_avi")
-        res = export_multi_plane(src, os.path.join(tmp, "out"), cfg)
-        ok = res["written_frames"] == 5 and (res["out_w"], res["out_h"]) == (240, 200)
-        ok = ok and bool(res["video_path"]) and os.path.getsize(res["video_path"]) > 0
-        msg = f"SELFTEST {'OK' if ok else 'FAIL'}: {res['written_frames']} frames, {res['out_w']}x{res['out_h']}, Qt6 OK"
-        return (0 if ok else 1), msg
+        cfg1 = MultiPlaneConfig(
+            regions=[reg_single],
+            start_frame=1,
+            end_frame=4,
+            export_images=True,
+            export_video=True,
+            video_codec="raw_avi",
+            frame_numbering="source",
+            export_valid_mask=True,
+            calibration_reference_path=str(calib_img_path),
+        )
+        out1 = tmp_path / "out_single"
+        res1 = export_multi_plane(str(exp_vid_path), str(out1), cfg1)
+        ok1 = (
+            res1["written_frames"] == 4
+            and (res1["out_w"], res1["out_h"]) == (240, 200)
+            and bool(res1["video_path"])
+            and os.path.getsize(res1["video_path"]) > 0
+            and (Path(res1["image_dir"]) / "frame_000001.tif").is_file()
+            and (Path(res1["image_dir"]) / "frame_000004.tif").is_file()
+            and bool(res1["regions"][0].get("pivlab_mask_file"))
+            and Path(res1["regions"][0]["pivlab_mask_file"]).is_file()
+        )
+        if not ok1:
+            return 1, "SELFTEST FAIL: single-plane source numbering / mask / video check failed"
+
+        # 4. Multi-plane odd-size simultaneous separate + stitched export + v2 JSON round-trip
+        r1 = PlaneRegionConfig(
+            name="区域1_斜槽",
+            src_points=[[60, 60], [160, 60], [160, 180], [60, 180]],
+            size_mode="pixels",
+            pixel_width=121,
+            pixel_height=101,
+        )
+        r2 = PlaneRegionConfig(
+            name="区域2_堆积板",
+            src_points=[[160, 60], [270, 60], [270, 180], [160, 180]],
+            size_mode="pixels",
+            pixel_width=101,
+            pixel_height=101,
+        )
+        cfg2 = MultiPlaneConfig(
+            regions=[r1, r2],
+            start_frame=0,
+            end_frame=2,
+            export_images=True,
+            export_video=True,
+            video_codec="raw_avi",
+            export_separate_regions=True,
+            export_stitched=True,
+            stitch_direction="horizontal",
+            stitch_align="auto_seam",
+            frame_numbering="source",
+            export_valid_mask=True,
+        )
+        cfg2_rt = MultiPlaneConfig.from_dict(json.loads(json.dumps(cfg2.to_dict())))
+        if cfg2_rt.frame_numbering != "source" or len(cfg2_rt.regions) != 2:
+            return 1, "SELFTEST FAIL: v2 JSON round-trip failed"
+        res2 = export_multi_plane(str(exp_vid_path), str(tmp_path / "out_multi"), cfg2_rt)
+        st = res2.get("stitched") or {}
+        ok2 = (
+            res2["written_frames"] == 3
+            and len(res2["regions"]) == 2
+            and res2["regions"][0]["output_resolution"] == [122, 102]
+            and bool(st.get("video_file"))
+            and os.path.getsize(st["video_file"]) > 0
+            and bool(st.get("pivlab_mask_file"))
+            and Path(st["pivlab_mask_file"]).is_file()
+        )
+        if not ok2:
+            return 1, "SELFTEST FAIL: multi-plane odd-size stitched export failed"
+
+        # 5. Headless CLI smoke test
+        cli_cfg_path = tmp_path / "cli_cfg.json"
+        cli_cfg_path.write_text(json.dumps(cfg1.to_dict()), encoding="utf-8")
+        cli_out = tmp_path / "out_cli"
+        cli_rc = _run_cli(["--config", str(cli_cfg_path), "--input", str(exp_vid_path), "--output", str(cli_out), "--start", "0", "--end", "1"])
+        if cli_rc != 0 or not (cli_out / "exp_run_pivlab_calibration.json").is_file():
+            return 1, "SELFTEST FAIL: headless CLI export failed"
+
+        # 6. Camera shake stabilization selftest (known shift +5.0, -3.5 px, rot +1.2 deg + moving debris blob)
+        from stabilizer import FrameStabilizer
+
+        rng = np.random.default_rng(42)
+        bg = np.zeros((480, 640, 3), dtype=np.uint8)
+        for _ in range(180):
+            cx, cy = int(rng.integers(30, 610)), int(rng.integers(30, 450))
+            rad = int(rng.integers(4, 14))
+            col = tuple(int(v) for v in rng.integers(80, 240, size=3))
+            cv2.circle(bg, (cx, cy), rad, col, -1)
+        for gx in range(40, 620, 48):
+            for gy in range(40, 460, 48):
+                cv2.rectangle(bg, (gx, gy), (gx + 14, gy + 14), (210, 210, 210), 2)
+        # Clear central chute region so debris moves cleanly inside chute
+        chute_poly = [[220.0, 120.0], [420.0, 120.0], [420.0, 380.0], [220.0, 380.0]]
+        cv2.rectangle(bg, (220, 120), (420, 380), (45, 45, 45), -1)
+
+        ang = np.deg2rad(1.2)
+        rot2 = np.array([[np.cos(ang), -np.sin(ang)], [np.sin(ang), np.cos(ang)]], dtype=np.float64)
+        c_pt = np.array([320.0, 240.0], dtype=np.float64)
+        t_vec = np.array([5.0, -3.5], dtype=np.float64)
+        m_ref2cur = np.zeros((2, 3), dtype=np.float64)
+        m_ref2cur[:2, :2] = rot2
+        m_ref2cur[:2, 2] = c_pt + t_vec - rot2 @ c_pt
+
+        shake_vid = tmp_path / "shake_run.avi"
+        sw = cv2.VideoWriter(str(shake_vid), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (640, 480))
+        shaken_frames = []
+        for i in range(6):
+            if i == 0:
+                f = bg.copy()
+            else:
+                f = cv2.warpAffine(bg, m_ref2cur, (640, 480), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)
+            # Moving debris blob inside chute (+25 px/frame)
+            cv2.circle(f, (320, 150 + i * 25), 18, (255, 255, 255), -1)
+            sw.write(f)
+            shaken_frames.append(f)
+        sw.release()
+
+        stab_rigid = FrameStabilizer(shaken_frames[0], motion="rigid", roi_mode="auto_outside", exclude_polygons=[chute_poly])
+        sr = stab_rigid.estimate(shaken_frames[1], use_temporal_hint=False)
+        if sr.fallback or abs(sr.dx_px - 5.0) > 0.5 or abs(sr.dy_px - (-3.5)) > 0.5 or abs(sr.rot_deg - 1.2) > 0.25:
+            return 1, f"SELFTEST FAIL: rigid stab recovery dx={sr.dx_px:.2f}, dy={sr.dy_px:.2f}, rot={sr.rot_deg:.2f}"
+
+        stab_roi = FrameStabilizer(
+            shaken_frames[0], motion="rigid", roi_mode="custom_rois", custom_rois=[[20.0, 20.0, 190.0, 450.0]]
+        )
+        sr_roi = stab_roi.estimate(shaken_frames[2], use_temporal_hint=False)
+        if sr_roi.fallback or abs(sr_roi.dx_px - 5.0) > 0.5 or abs(sr_roi.dy_px - (-3.5)) > 0.5:
+            return 1, f"SELFTEST FAIL: custom_rois stab recovery dx={sr_roi.dx_px:.2f}, dy={sr_roi.dy_px:.2f}"
+
+        for m_mode in ("translation", "homography"):
+            st_m = FrameStabilizer(shaken_frames[0], motion=m_mode, roi_mode="auto_outside", exclude_polygons=[chute_poly])
+            res_m = st_m.estimate(shaken_frames[1], use_temporal_hint=False)
+            if res_m.fallback:
+                return 1, f"SELFTEST FAIL: {m_mode} stab fell back unexpectedly"
+
+        reg_stab = PlaneRegionConfig(
+            src_points=chute_poly,
+            size_mode="pixels",
+            pixel_width=200,
+            pixel_height=260,
+        )
+        cfg_stab = MultiPlaneConfig(
+            regions=[reg_stab],
+            start_frame=0,
+            end_frame=5,
+            export_images=True,
+            export_video=True,
+            video_codec="raw_avi",
+            stabilize_enabled=True,
+            stabilize_motion="rigid",
+            stabilize_ref_mode="first_frame",
+            stabilize_roi_mode="auto_outside",
+        )
+        res_stab = export_multi_plane(str(shake_vid), str(tmp_path / "out_stab"), cfg_stab)
+        stab_info = res_stab.get("stabilization") or {}
+        trace_csv = Path(stab_info.get("trace_csv", ""))
+        trace_lines = trace_csv.read_text(encoding="utf-8").strip().splitlines() if trace_csv.is_file() else []
+        meta_stab = json.loads(Path(res_stab["metadata_path"]).read_text(encoding="utf-8")).get("stabilization") or {}
+        ok_stab = (
+            res_stab["written_frames"] == 6
+            and len(trace_lines) == 7
+            and stab_info.get("fallback_frames", 1) == 0
+            and abs(stab_info.get("max_rot_deg", 0.0) - 1.2) <= 0.25
+            and meta_stab.get("enabled") is True
+        )
+        if not ok_stab:
+            return 1, f"SELFTEST FAIL: stabilized export check failed ({stab_info})"
+
+        return 0, (
+            f"SELFTEST OK: dual-media Qt6 UI, remap(diff<={max_diff}), "
+            f"single({res1['written_frames']}f), multi-odd-stitched({st['output_resolution'][0]}x{st['output_resolution'][1]}), "
+            f"stab(dx={sr.dx_px:.2f},dy={sr.dy_px:.2f},rot={sr.rot_deg:.2f}), CLI OK"
+        )
 
 
 def main() -> None:
     if "--selftest" in sys.argv:
         sys.exit(_selftest())
+    if "--config" in sys.argv or "--input" in sys.argv:
+        sys.exit(_run_cli(sys.argv[1:]))
     from main_window import run
 
     sys.exit(run())

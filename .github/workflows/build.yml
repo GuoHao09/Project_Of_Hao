@@ -51,7 +51,7 @@ jobs:
       - name: Dependency check, syntax check & Qt selftest (source)
         run: |
           python app.py --check-deps
-          python -m py_compile app.py main_window.py qt_viewport.py rectifier_core.py dependency_check.py
+          python -m py_compile app.py main_window.py qt_viewport.py rectifier_core.py stabilizer.py batch_dialog.py dependency_check.py
           python app.py --selftest
 
       - name: Build executable (PyInstaller + PySide6)
@@ -62,8 +62,10 @@ jobs:
           --collect-data imageio_ffmpeg
           --hidden-import dependency_check
           --hidden-import rectifier_core
+          --hidden-import stabilizer
           --hidden-import main_window
           --hidden-import qt_viewport
+          --hidden-import batch_dialog
           --exclude-module tkinter
           --exclude-module PIL
           --exclude-module PySide6.QtWebEngineCore

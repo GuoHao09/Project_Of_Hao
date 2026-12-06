@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import csv
 import json
 import math
 import os
@@ -21,6 +23,14 @@ import numpy as np
 if "cv2" in os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH", ""):
     os.environ.pop("QT_QPA_PLATFORM_PLUGIN_PATH", None)
 
+
+IMAGE_FILE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
+VIDEO_FILE_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".mts", ".mpg", ".mpeg", ".wmv"}
+
+FRAME_NUMBERING_MODES = {
+    "sequential": "顺序编号 (frame_000001 ...)",
+    "source": "原视频帧号 (frame_001250 ...)",
+}
 
 INTERPOLATION_MODES = {
     "cubic": ("双三次插值 INTER_CUBIC (推荐 PIV)", cv2.INTER_CUBIC),
@@ -249,6 +259,20 @@ class MultiPlaneConfig:
     stitch_direction: str = "horizontal"  # "horizontal" | "vertical"
     stitch_align: str = "auto_seam"  # "auto_seam" | "center" | "start" | "end"
 
+    # Extended options
+    frame_numbering: str = "sequential"  # "sequential" | "source"
+    export_valid_mask: bool = True
+    calibration_reference_path: str = ""
+    calibration_reference_frame: int = 0
+
+    # Camera shake stabilization options
+    stabilize_enabled: bool = False
+    stabilize_motion: str = "rigid"  # "rigid" | "translation" | "homography"
+    stabilize_ref_mode: str = "calib_or_start"  # "calib_or_start" | "start_frame" | "first_frame"
+    stabilize_roi_mode: str = "auto_outside"  # "auto_outside" | "custom_rois"
+    stabilize_rois: list[list[float]] = field(default_factory=list)
+    stabilize_max_shift_px: float = 120.0
+
     def to_dict(self) -> dict:
         d = asdict(self)
         d["config_version"] = 2
@@ -314,26 +338,127 @@ def probe_video(video_path: str) -> VideoInfo:
         cap.release()
 
 
-def read_video_frame(video_path: str, frame_index: int) -> np.ndarray:
-    """Read a specific BGR frame from video_path."""
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise RuntimeError(f"无法打开视频文件: {video_path}")
+def read_image_unicode_safe(path: str) -> np.ndarray:
+    """Read a BGR image safely even when path contains Chinese/Unicode characters on Windows."""
     try:
-        frame_index = max(0, int(frame_index))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            for _ in range(frame_index + 1):
-                ok, frame = cap.read()
+        buf = np.fromfile(path, dtype=np.uint8)
+    except OSError as exc:
+        raise RuntimeError(f"无法读取图像文件: {path} ({exc})") from exc
+    if buf.size == 0:
+        raise RuntimeError(f"图像文件为空或无法读取: {path}")
+    img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError(f"无法解码图像文件: {path}")
+    return img
+
+
+class VideoReader:
+    """Persistent VideoCapture wrapper with sequential fast-path and bounded seek fallback."""
+
+    def __init__(self, video_path: str):
+        self.path = video_path
+        self.info = probe_video(video_path)
+        self._cap = cv2.VideoCapture(video_path)
+        if not self._cap.isOpened():
+            raise RuntimeError(f"无法打开视频文件: {video_path}")
+        self._last_idx: Optional[int] = None
+
+    def read(self, frame_index: int) -> np.ndarray:
+        if self._cap is None or not self._cap.isOpened():
+            raise RuntimeError(f"视频读取器已关闭: {self.path}")
+        idx = max(0, min(int(frame_index), self.info.frame_count - 1))
+        if self._last_idx is not None and idx == self._last_idx + 1:
+            ok, frame = self._cap.read()
+            if ok and frame is not None:
+                self._last_idx = idx
+                return frame
+        self._cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, frame = self._cap.read()
+        if ok and frame is not None:
+            self._last_idx = idx
+            return frame
+        if idx <= 300:
+            self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            for _ in range(idx + 1):
+                ok, frame = self._cap.read()
                 if not ok:
                     break
-        if not ok or frame is None:
-            raise RuntimeError(f"无法读取第 {frame_index} 帧。")
-        return frame
-    finally:
-        cap.release()
+            if ok and frame is not None:
+                self._last_idx = idx
+                return frame
+        self._last_idx = None
+        raise RuntimeError(f"无法跳转到第 {idx} 帧")
+
+    def close(self) -> None:
+        if self._cap is not None:
+            try:
+                self._cap.release()
+            except Exception:
+                pass
+            self._cap = None
+        self._last_idx = None
+
+    def __enter__(self) -> "VideoReader":
+        return self
+
+    def __exit__(self, *_args) -> None:
+        self.close()
+
+
+def read_video_frame(video_path: str, frame_index: int) -> np.ndarray:
+    """Read a specific BGR frame from video_path."""
+    with VideoReader(video_path) as reader:
+        return reader.read(frame_index)
+
+
+def make_red_cyan_overlay(ref_bgr: np.ndarray, cur_bgr: np.ndarray) -> np.ndarray:
+    """Build a red/cyan difference overlay: static pixels appear gray, shifted edges appear red/cyan."""
+    if ref_bgr.shape[:2] != cur_bgr.shape[:2]:
+        raise ValueError("标定参考与实验视频分辨率不一致，无法叠图对比。")
+    ref_g = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2GRAY) if ref_bgr.ndim == 3 else ref_bgr
+    cur_g = cv2.cvtColor(cur_bgr, cv2.COLOR_BGR2GRAY) if cur_bgr.ndim == 3 else cur_bgr
+    return np.stack([cur_g, cur_g, ref_g], axis=2)
+
+
+def estimate_frame_shift_px(ref_bgr: np.ndarray, cur_bgr: np.ndarray) -> Optional[tuple[float, float]]:
+    """Estimate global translation shift (dx, dy) in pixels from ref_bgr to cur_bgr via phase correlation."""
+    try:
+        if ref_bgr.shape[:2] != cur_bgr.shape[:2]:
+            return None
+        h, w = ref_bgr.shape[:2]
+        if h < 16 or w < 16:
+            return None
+        ref_g = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2GRAY) if ref_bgr.ndim == 3 else ref_bgr
+        cur_g = cv2.cvtColor(cur_bgr, cv2.COLOR_BGR2GRAY) if cur_bgr.ndim == 3 else cur_bgr
+        max_side = max(h, w)
+        scale = min(1.0, 640.0 / float(max_side))
+        if scale < 1.0:
+            nw = max(16, int(round(w * scale)))
+            nh = max(16, int(round(h * scale)))
+            ref_s = cv2.resize(ref_g, (nw, nh), interpolation=cv2.INTER_AREA)
+            cur_s = cv2.resize(cur_g, (nw, nh), interpolation=cv2.INTER_AREA)
+            eff_scale = nw / float(w)
+        else:
+            ref_s = ref_g
+            cur_s = cur_g
+            eff_scale = 1.0
+        win = cv2.createHanningWindow((ref_s.shape[1], ref_s.shape[0]), cv2.CV_32F)
+        (dx, dy), _ = cv2.phaseCorrelate(ref_s.astype(np.float32) * win, cur_s.astype(np.float32) * win)
+        return round(float(dx) / eff_scale, 2), round(float(dy) / eff_scale, 2)
+    except Exception:
+        return None
+
+
+def rotate_quad_clockwise(points: Sequence[Sequence[float]]) -> list[list[float]]:
+    """Rotate 4 points [TL, TR, BR, BL] -> [BL, TL, TR, BR] so rectified output rotates 90° clockwise."""
+    if len(points) != 4:
+        raise ValueError("需要恰好 4 个锚点。")
+    return [
+        [float(points[3][0]), float(points[3][1])],
+        [float(points[0][0]), float(points[0][1])],
+        [float(points[1][0]), float(points[1][1])],
+        [float(points[2][0]), float(points[2][1])],
+    ]
 
 
 def order_points_clockwise(points: Sequence[Sequence[float]]) -> list[list[float]]:
@@ -632,6 +757,11 @@ def compute_stitched_layout(
             warnings.append("提示：各区域像素密度(px/单位)不一致，建议点击「同步像素密度」后再拼接。")
 
     if direction == "horizontal":
+        for i, g in enumerate(geoms):
+            u0, _v0, u1, _v1 = g["export_rect_uv"]
+            if (i < n - 1 and u1 > 1.001) or (i > 0 and u0 < -0.001):
+                warnings.append("提示：存在区域向转折线外侧延伸，拼接缝处可能出现局部重叠画面。")
+                break
         x_offsets = [0]
         for i in range(1, n):
             x_offsets.append(x_offsets[-1] + geoms[i - 1]["out_w"])
@@ -670,6 +800,11 @@ def compute_stitched_layout(
         out_h = max(y_offsets[i] + geoms[i]["out_h"] for i in range(n))
         seam_coords = x_offsets[1:]
     elif direction == "vertical":
+        for i, g in enumerate(geoms):
+            _u0, v0, _u1, v1 = g["export_rect_uv"]
+            if (i < n - 1 and v1 > 1.001) or (i > 0 and v0 < -0.001):
+                warnings.append("提示：存在区域向转折线外侧延伸，拼接缝处可能出现局部重叠画面。")
+                break
         y_offsets = [0]
         for i in range(1, n):
             y_offsets.append(y_offsets[-1] + geoms[i - 1]["out_h"])
@@ -753,6 +888,98 @@ def compute_stitched_layout(
     }
 
 
+@dataclass
+class RectifyPlan:
+    """Precomputed remap tables and valid-pixel mask for a fixed homography."""
+
+    H: np.ndarray
+    out_w: int
+    out_h: int
+    src_w: int
+    src_h: int
+    map1: Optional[np.ndarray]
+    map2: Optional[np.ndarray]
+    valid_mask: np.ndarray
+
+
+def build_rectify_plan(
+    H: np.ndarray,
+    dst_quad: np.ndarray,
+    src_w: int,
+    src_h: int,
+    out_w: int,
+    out_h: int,
+    max_remap_pixels: int = 25_000_000,
+) -> RectifyPlan:
+    """Precompute CV_16SC2 remap tables and out-of-frame valid mask for repeated frame rectification."""
+    if out_w * out_h <= max_remap_pixels:
+        H_inv = np.linalg.inv(H.astype(np.float64))
+        dst_center = np.mean(np.asarray(dst_quad, dtype=np.float64), axis=0)
+        w_ref = float(H_inv[2, 0] * dst_center[0] + H_inv[2, 1] * dst_center[1] + H_inv[2, 2])
+        xd = np.arange(out_w, dtype=np.float64)[None, :]
+        yd = np.arange(out_h, dtype=np.float64)[:, None]
+        hom_w = H_inv[2, 0] * xd + H_inv[2, 1] * yd + H_inv[2, 2]
+        depth_ok = (hom_w * w_ref > 1e-12) & (np.abs(hom_w) > 1e-9)
+        safe_w = np.where(depth_ok, hom_w, 1.0)
+        src_x = (H_inv[0, 0] * xd + H_inv[0, 1] * yd + H_inv[0, 2]) / safe_w
+        src_y = (H_inv[1, 0] * xd + H_inv[1, 1] * yd + H_inv[1, 2]) / safe_w
+        in_frame = depth_ok & (src_x >= 0.0) & (src_x <= src_w - 1.0) & (src_y >= 0.0) & (src_y <= src_h - 1.0)
+        valid_mask = np.where(in_frame, np.uint8(255), np.uint8(0))
+        # Guard against int16 overflow in CV_16SC2 for pixels projecting far outside source image
+        near = depth_ok & (src_x >= -4.0) & (src_x <= src_w + 3.0) & (src_y >= -4.0) & (src_y <= src_h + 3.0)
+        mx = np.where(near, src_x, -10.0).astype(np.float32)
+        my = np.where(near, src_y, -10.0).astype(np.float32)
+        map1, map2 = cv2.convertMaps(mx, my, cv2.CV_16SC2)
+    else:
+        map1 = map2 = None
+        valid_mask = cv2.warpPerspective(
+            np.full((src_h, src_w), 255, dtype=np.uint8),
+            H,
+            (out_w, out_h),
+            flags=cv2.INTER_NEAREST,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+    return RectifyPlan(
+        H=H,
+        out_w=out_w,
+        out_h=out_h,
+        src_w=src_w,
+        src_h=src_h,
+        map1=map1,
+        map2=map2,
+        valid_mask=valid_mask,
+    )
+
+
+def rectify_frame_with_plan(
+    frame_bgr: np.ndarray,
+    plan: RectifyPlan,
+    interpolation: str = "cubic",
+    grayscale: bool = False,
+) -> np.ndarray:
+    """Apply perspective rectification using a precomputed RectifyPlan."""
+    _, interp_flag = INTERPOLATION_MODES.get(interpolation, INTERPOLATION_MODES["cubic"])
+    src = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY) if grayscale else frame_bgr
+    if plan.map1 is not None and plan.map2 is not None:
+        return cv2.remap(
+            src,
+            plan.map1,
+            plan.map2,
+            interpolation=interp_flag,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+    return cv2.warpPerspective(
+        src,
+        plan.H,
+        (plan.out_w, plan.out_h),
+        flags=interp_flag,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+
+
 def rectify_frame(
     frame_bgr: np.ndarray,
     H: np.ndarray,
@@ -796,13 +1023,51 @@ def compose_stitched_frame(
     return canvas
 
 
-def build_stitched_mask(layout: dict) -> np.ndarray:
-    """Build binary mask (255 = valid rectified area, 0 = padded empty area) for PIVlab."""
+def build_stitched_mask(
+    layout: dict,
+    region_valid_masks: Optional[Sequence[np.ndarray]] = None,
+) -> np.ndarray:
+    """Build binary mask (255 = valid rectified area, 0 = padded/out-of-frame area) for PIVlab."""
     mask = np.zeros((layout["out_h"], layout["out_w"]), dtype=np.uint8)
-    for pl in layout["placements"]:
+    for idx, pl in enumerate(layout["placements"]):
         x, y, w, h = pl["x"], pl["y"], pl["w"], pl["h"]
-        mask[y : y + h, x : x + w] = 255
+        if region_valid_masks is not None and idx < len(region_valid_masks):
+            vm = region_valid_masks[idx]
+            uh = min(h, vm.shape[0])
+            uw = min(w, vm.shape[1])
+            mask[y : y + uh, x : x + uw] = vm[:uh, :uw]
+        else:
+            mask[y : y + h, x : x + w] = 255
     return mask
+
+
+def check_free_disk_gb(out_dir: str) -> Optional[float]:
+    """Return available disk space in GB for out_dir (or its nearest existing ancestor)."""
+    try:
+        p = Path(out_dir).resolve()
+        while not p.exists():
+            parent = p.parent
+            if parent == p:
+                break
+            p = parent
+        usage = shutil.disk_usage(p)
+        return float(usage.free) / (1024 ** 3)
+    except Exception:
+        return None
+
+
+def find_existing_frame_files(out_dir: str) -> list[Path]:
+    """Find existing exported frame_*.tif/png files under out_dir/*_frames_* subdirectories."""
+    root = Path(out_dir)
+    if not root.is_dir():
+        return []
+    found: list[Path] = []
+    for sub in root.iterdir():
+        if sub.is_dir() and "_frames_" in sub.name:
+            for item in sub.iterdir():
+                if item.is_file() and item.name.startswith("frame_") and item.suffix.lower() in (".tif", ".tiff", ".png"):
+                    found.append(item)
+    return found
 
 
 def estimate_export_sizes_gb(
@@ -903,7 +1168,7 @@ def _build_ffmpeg_cmd(
 
 
 class _OutputStreamWriter:
-    """Manages one image-sequence dir and/or one FFmpeg lossless video pipe."""
+    """Manages one image-sequence dir (async bounded writer) and/or one FFmpeg lossless video pipe."""
 
     def __init__(
         self,
@@ -930,33 +1195,46 @@ class _OutputStreamWriter:
         self.ffmpeg_proc: Optional[subprocess.Popen] = None
         self._stderr_chunks: list[bytes] = []
         self._stderr_thread: Optional[threading.Thread] = None
+        self._img_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._img_sem: Optional[threading.Semaphore] = None
+        self._err_lock = threading.Lock()
+        self._write_error: Optional[BaseException] = None
 
         if export_images:
             self.img_dir = out_root / f"{prefix}_frames_{image_format}"
             self.img_dir.mkdir(parents=True, exist_ok=True)
+            workers = min(4, os.cpu_count() or 2)
+            self._img_pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+            self._img_sem = threading.Semaphore(16)
 
         if export_video:
-            if not ffmpeg_exe:
-                raise RuntimeError("未找到 FFmpeg，请安装 FFmpeg 或 imageio-ffmpeg。")
-            _, ext, _ = VIDEO_CODECS[video_codec]
-            self.video_path = out_root / f"{prefix}_rectified_{video_codec}{ext}"
-            cmd = _build_ffmpeg_cmd(
-                ffmpeg_exe=ffmpeg_exe,
-                output_video_path=str(self.video_path),
-                out_w=out_w,
-                out_h=out_h,
-                out_fps=out_fps,
-                grayscale=grayscale,
-                video_codec=video_codec,
-            )
-            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            self.ffmpeg_proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                creationflags=creationflags,
-            )
+            try:
+                if not ffmpeg_exe:
+                    raise RuntimeError("未找到 FFmpeg，请安装 FFmpeg 或 imageio-ffmpeg。")
+                _, ext, _ = VIDEO_CODECS[video_codec]
+                self.video_path = out_root / f"{prefix}_rectified_{video_codec}{ext}"
+                cmd = _build_ffmpeg_cmd(
+                    ffmpeg_exe=ffmpeg_exe,
+                    output_video_path=str(self.video_path),
+                    out_w=out_w,
+                    out_h=out_h,
+                    out_fps=out_fps,
+                    grayscale=grayscale,
+                    video_codec=video_codec,
+                )
+                creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                self.ffmpeg_proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    creationflags=creationflags,
+                )
+            except Exception:
+                if self._img_pool is not None:
+                    self._img_pool.shutdown(wait=False)
+                    self._img_pool = None
+                raise
 
             def _drain(pipe):
                 try:
@@ -973,10 +1251,37 @@ class _OutputStreamWriter:
             )
             self._stderr_thread.start()
 
+    def _raise_if_write_error(self) -> None:
+        with self._err_lock:
+            err = self._write_error
+        if err is not None:
+            raise RuntimeError(f"图像异步写入失败: {err}") from err
+
+    def _write_image_task(self, img_path: Path, img_buf: np.ndarray) -> None:
+        try:
+            _save_image_unicode_safe(img_path, img_buf, self.image_format, self.png_compression)
+        except BaseException as exc:
+            with self._err_lock:
+                if self._write_error is None:
+                    self._write_error = exc
+        finally:
+            if self._img_sem is not None:
+                self._img_sem.release()
+
     def write_frame(self, frame_num: int, img: np.ndarray) -> None:
-        if self.export_images and self.img_dir is not None:
+        self._raise_if_write_error()
+        if self.export_images and self.img_dir is not None and self._img_pool is not None and self._img_sem is not None:
             img_path = self.img_dir / f"frame_{frame_num:06d}{self.img_ext}"
-            _save_image_unicode_safe(img_path, img, self.image_format, self.png_compression)
+            self._img_sem.acquire()
+            try:
+                self._raise_if_write_error()
+                img_copy = np.ascontiguousarray(img)
+                if img_copy is img:
+                    img_copy = img.copy()
+                self._img_pool.submit(self._write_image_task, img_path, img_copy)
+            except BaseException:
+                self._img_sem.release()
+                raise
 
         if self.export_video and self.ffmpeg_proc is not None and self.ffmpeg_proc.stdin is not None:
             try:
@@ -985,6 +1290,9 @@ class _OutputStreamWriter:
                 raise RuntimeError("FFmpeg 写入管道中断，请检查磁盘空间或编码器设置。") from exc
 
     def close(self, cancelled: bool = False) -> None:
+        if self._img_pool is not None:
+            self._img_pool.shutdown(wait=True)
+            self._img_pool = None
         if self.ffmpeg_proc is not None:
             if self.ffmpeg_proc.stdin is not None:
                 try:
@@ -997,6 +1305,8 @@ class _OutputStreamWriter:
             if not cancelled and ret != 0:
                 err_text = b"".join(self._stderr_chunks).decode("utf-8", errors="replace").strip()
                 raise RuntimeError(f"FFmpeg 导出失败 (exit {ret}): {err_text}")
+        if not cancelled:
+            self._raise_if_write_error()
 
 
 def export_multi_plane(
@@ -1031,15 +1341,33 @@ def export_multi_plane(
     total_target_frames = (end_f - start_f) // step + 1
     out_fps = info.fps / step
 
-    # Precompute geometries
+    # Precompute geometries and remap plans
     sep_geoms: list[dict] = []
+    sep_plans: list[RectifyPlan] = []
+    sep_prefixes: list[str] = []
     if do_separate:
-        for r in enabled_regions:
+        used_names: dict[str, int] = {}
+        for idx, r in enumerate(enabled_regions):
             g = compute_output_geometry(r, ensure_even_for_video=config.export_video)
             g["region"] = r
             sep_geoms.append(g)
+            sep_plans.append(
+                build_rectify_plan(
+                    g["H"], g["dst_quad"], info.width, info.height, g["out_w"], g["out_h"]
+                )
+            )
+            if not is_multi:
+                prefix = Path(video_path).stem
+            else:
+                safe = sanitize_filename(r.name, f"region{idx + 1}")
+                count = used_names.get(safe, 0) + 1
+                used_names[safe] = count
+                tag = safe if count == 1 else f"{safe}_{count}"
+                prefix = f"{Path(video_path).stem}_{tag}"
+            sep_prefixes.append(prefix)
 
     stitch_layout: Optional[dict] = None
+    stitch_plans: list[RectifyPlan] = []
     if do_stitched:
         stitch_layout = compute_stitched_layout(
             enabled_regions,
@@ -1047,28 +1375,66 @@ def export_multi_plane(
             align=config.stitch_align,
             ensure_even_for_video=config.export_video,
         )
+        for pl in stitch_layout["placements"]:
+            g = pl["geom"]
+            stitch_plans.append(
+                build_rectify_plan(
+                    g["H"], g["dst_quad"], info.width, info.height, g["out_w"], g["out_h"]
+                )
+            )
 
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     stem = Path(video_path).stem
     ffmpeg_exe = find_ffmpeg_executable() if config.export_video else None
 
+    stabilizer = None
+    stab_ref_idx: Optional[int] = None
+    stab_warnings: list[str] = []
+    stab_trace_rows: list[tuple] = []
+    if config.stabilize_enabled:
+        from stabilizer import FrameStabilizer, make_identity_result
+
+        ref_frame_bgr: Optional[np.ndarray] = None
+        if (
+            config.stabilize_ref_mode == "calib_or_start"
+            and config.calibration_reference_path
+            and Path(config.calibration_reference_path).is_file()
+        ):
+            cal_p = Path(config.calibration_reference_path)
+            try:
+                if cal_p.suffix.lower() in IMAGE_FILE_EXTS:
+                    cand = read_image_unicode_safe(str(cal_p))
+                else:
+                    cand = read_video_frame(str(cal_p), config.calibration_reference_frame)
+                if cand.shape[:2] == (info.height, info.width):
+                    ref_frame_bgr = cand
+                    stab_ref_idx = -1
+                else:
+                    stab_warnings.append("标定参考与实验视频分辨率不一致，稳像已回退使用导出起始帧作为锁定基准。")
+            except Exception as exc:
+                stab_warnings.append(f"读取标定参考用于稳像失败 ({exc})，已回退使用导出起始帧。")
+
+        if ref_frame_bgr is None:
+            stab_ref_idx = 0 if config.stabilize_ref_mode == "first_frame" else start_f
+            ref_frame_bgr = read_video_frame(video_path, stab_ref_idx)
+
+        stabilizer = FrameStabilizer(
+            ref_frame_bgr,
+            motion=config.stabilize_motion,
+            roi_mode=config.stabilize_roi_mode,
+            exclude_polygons=[r.src_points for r in enabled_regions],
+            custom_rois=config.stabilize_rois,
+            max_shift_px=config.stabilize_max_shift_px,
+        )
+        stab_warnings.extend(stabilizer.warnings)
+
     sep_writers: list[_OutputStreamWriter] = []
     stitch_writer: Optional[_OutputStreamWriter] = None
 
     try:
         if do_separate:
-            used_names: dict[str, int] = {}
-            for idx, g in enumerate(sep_geoms):
-                r: PlaneRegionConfig = g["region"]
-                if not is_multi:
-                    prefix = stem
-                else:
-                    safe = sanitize_filename(r.name, f"region{idx + 1}")
-                    count = used_names.get(safe, 0) + 1
-                    used_names[safe] = count
-                    tag = safe if count == 1 else f"{safe}_{count}"
-                    prefix = f"{stem}_{tag}"
+            for g, prefix in zip(sep_geoms, sep_prefixes):
                 writer = _OutputStreamWriter(
                     out_root=out_root,
                     prefix=prefix,
@@ -1141,41 +1507,79 @@ def export_multi_plane(
 
             if (current_f - start_f) % step == 0:
                 written += 1
+                out_frame_num = current_f if config.frame_numbering == "source" else written
+
+                stab_res = None
+                if stabilizer is not None:
+                    if stab_ref_idx is not None and current_f == stab_ref_idx:
+                        stab_res = make_identity_result()
+                    else:
+                        stab_res = stabilizer.estimate(frame, use_temporal_hint=True)
+                    stab_trace_rows.append(
+                        (
+                            current_f,
+                            round(stab_res.dx_px, 4),
+                            round(stab_res.dy_px, 4),
+                            round(stab_res.rot_deg, 5),
+                            round(stab_res.scale, 6),
+                            stab_res.inliers,
+                            round(stab_res.reproj_rmse_px, 4),
+                            stab_res.method,
+                            int(stab_res.fallback),
+                        )
+                    )
 
                 # Rectify & write separate regions
                 sep_frames: list[np.ndarray] = []
                 if do_separate:
-                    for g, writer in zip(sep_geoms, sep_writers):
-                        rect = rectify_frame(
-                            frame,
-                            H=g["H"],
-                            out_w=g["out_w"],
-                            out_h=g["out_h"],
-                            interpolation=config.interpolation,
-                            grayscale=config.grayscale,
-                        )
-                        writer.write_frame(written, rect)
+                    for g, plan, writer in zip(sep_geoms, sep_plans, sep_writers):
+                        if stab_res is not None:
+                            h_t = g["H"].astype(np.float64) @ stab_res.M
+                            rect = rectify_frame(
+                                frame,
+                                H=h_t,
+                                out_w=g["out_w"],
+                                out_h=g["out_h"],
+                                interpolation=config.interpolation,
+                                grayscale=config.grayscale,
+                            )
+                        else:
+                            rect = rectify_frame_with_plan(
+                                frame,
+                                plan=plan,
+                                interpolation=config.interpolation,
+                                grayscale=config.grayscale,
+                            )
+                        writer.write_frame(out_frame_num, rect)
                         sep_frames.append(rect)
 
                 # Rectify & write stitched canvas
                 if do_stitched and stitch_layout is not None and stitch_writer is not None:
                     stitch_parts = []
-                    for idx, pl in enumerate(stitch_layout["placements"]):
+                    for idx, (pl, s_plan) in enumerate(zip(stitch_layout["placements"], stitch_plans)):
                         g = pl["geom"]
-                        # Reuse rectified frame if dimensions match separate export (saves CPU!)
+                        # Reuse rectified frame if separate export covers >= stitched size (handles even-padding!)
                         if (
                             do_separate
                             and idx < len(sep_frames)
-                            and sep_frames[idx].shape[1] == g["out_w"]
-                            and sep_frames[idx].shape[0] == g["out_h"]
+                            and sep_frames[idx].shape[1] >= g["out_w"]
+                            and sep_frames[idx].shape[0] >= g["out_h"]
                         ):
-                            part = sep_frames[idx]
-                        else:
+                            part = sep_frames[idx][: g["out_h"], : g["out_w"]]
+                        elif stab_res is not None:
+                            h_t = g["H"].astype(np.float64) @ stab_res.M
                             part = rectify_frame(
                                 frame,
-                                H=g["H"],
+                                H=h_t,
                                 out_w=g["out_w"],
                                 out_h=g["out_h"],
+                                interpolation=config.interpolation,
+                                grayscale=config.grayscale,
+                            )
+                        else:
+                            part = rectify_frame_with_plan(
+                                frame,
+                                plan=s_plan,
                                 interpolation=config.interpolation,
                                 grayscale=config.grayscale,
                             )
@@ -1183,7 +1587,7 @@ def export_multi_plane(
                     stitched_img = compose_stitched_frame(
                         stitch_parts, stitch_layout, grayscale=config.grayscale
                     )
-                    stitch_writer.write_frame(written, stitched_img)
+                    stitch_writer.write_frame(out_frame_num, stitched_img)
 
                 if progress_callback is not None:
                     elapsed = max(1e-6, time.perf_counter() - t0)
@@ -1211,11 +1615,15 @@ def export_multi_plane(
         if first_err is not None:
             raise first_err
 
-    # Save PIVlab calibration metadata + optional stitched mask
+    # Save PIVlab calibration metadata + optional valid-pixel / stitched masks
     dt_ms = 1000.0 / out_fps if out_fps > 0 else 0.0
     region_results = []
-    for g, writer in zip(sep_geoms, sep_writers):
+    for g, plan, prefix, writer in zip(sep_geoms, sep_plans, sep_prefixes, sep_writers):
         r: PlaneRegionConfig = g["region"]
+        reg_mask_path: Optional[Path] = None
+        if config.export_valid_mask and bool(np.any(plan.valid_mask == 0)):
+            reg_mask_path = out_root / f"{prefix}_pivlab_mask.png"
+            _save_image_unicode_safe(reg_mask_path, plan.valid_mask, "png", png_compression=3)
         region_results.append(
             {
                 "name": r.name,
@@ -1229,6 +1637,7 @@ def export_multi_plane(
                 "physical_unit": g["unit"],
                 "unit_per_pixel": g["unit_per_pixel"],
                 "pixels_per_unit": g["pixels_per_unit"],
+                "pivlab_mask_file": str(reg_mask_path) if reg_mask_path else None,
                 "image_sequence_dir": str(writer.img_dir) if writer.img_dir else None,
                 "video_file": str(writer.video_path) if writer.video_path else None,
             }
@@ -1237,7 +1646,8 @@ def export_multi_plane(
     stitched_result = None
     if do_stitched and stitch_layout is not None and stitch_writer is not None:
         mask_path = out_root / f"{stem}_stitched_pivlab_mask.png"
-        mask_img = build_stitched_mask(stitch_layout)
+        valid_masks = [p.valid_mask for p in stitch_plans] if config.export_valid_mask else None
+        mask_img = build_stitched_mask(stitch_layout, region_valid_masks=valid_masks)
         _save_image_unicode_safe(mask_path, mask_img, "png", png_compression=3)
         stitched_result = {
             "output_resolution": [stitch_layout["out_w"], stitch_layout["out_h"]],
@@ -1261,16 +1671,57 @@ def export_multi_plane(
             "warnings": stitch_layout["warnings"],
         }
 
+    stab_summary = None
+    if stabilizer is not None:
+        trace_path = out_root / f"{stem}_stabilization_trace.csv"
+        with trace_path.open("w", newline="", encoding="utf-8") as fh:
+            writer_csv = csv.writer(fh)
+            writer_csv.writerow(
+                ["frame_idx", "dx_px", "dy_px", "rot_deg", "scale", "inliers", "reproj_rmse_px", "method", "fallback"]
+            )
+            writer_csv.writerows(stab_trace_rows)
+        if stab_trace_rows:
+            shifts = [math.hypot(r[1], r[2]) for r in stab_trace_rows]
+            rots = [abs(r[3]) for r in stab_trace_rows]
+            fallbacks = sum(r[8] for r in stab_trace_rows)
+            max_shift_obs = round(max(shifts), 3)
+            rms_shift_obs = round(math.sqrt(sum(s * s for s in shifts) / len(shifts)), 3)
+            max_rot_obs = round(max(rots), 4)
+        else:
+            fallbacks = 0
+            max_shift_obs = rms_shift_obs = max_rot_obs = 0.0
+        stab_summary = {
+            "enabled": True,
+            "motion": config.stabilize_motion,
+            "ref_mode": config.stabilize_ref_mode,
+            "roi_mode": config.stabilize_roi_mode,
+            "trace_csv": str(trace_path),
+            "max_shift_px": max_shift_obs,
+            "rms_shift_px": rms_shift_obs,
+            "max_rot_deg": max_rot_obs,
+            "fallback_frames": fallbacks,
+            "warnings": stab_warnings,
+        }
+
     meta_path = out_root / f"{stem}_pivlab_calibration.json"
+    calib_ref_info = None
+    if config.calibration_reference_path:
+        calib_ref_info = {
+            "path": config.calibration_reference_path,
+            "frame": int(config.calibration_reference_frame),
+        }
     metadata = {
         "source_video": video_path,
+        "calibration_reference": calib_ref_info,
         "source_resolution": [info.width, info.height],
         "source_fps": info.fps,
         "exported_frames": written,
         "frame_range": {"start": start_f, "end": end_f, "step": step},
+        "frame_numbering": config.frame_numbering,
         "output_fps": out_fps,
         "grayscale": config.grayscale,
         "interpolation": config.interpolation,
+        "stabilization": stab_summary,
         "pivlab_hints": {
             "time_step_dt_ms": round(dt_ms, 6),
             "note": (
@@ -1294,6 +1745,7 @@ def export_multi_plane(
         "elapsed_sec": time.perf_counter() - t0,
         "regions": region_results,
         "stitched": stitched_result,
+        "stabilization": stab_summary,
         # Backward-compat convenience fields
         "image_dir": first_reg["image_sequence_dir"] if first_reg else (stitched_result["image_sequence_dir"] if stitched_result else None),
         "video_path": first_reg["video_file"] if first_reg else (stitched_result["video_file"] if stitched_result else None),

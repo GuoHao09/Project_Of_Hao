@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 from pathlib import Path
 from typing import Optional
 
+import cv2
 import numpy as np
-from PySide6.QtCore import QObject, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, QSettings, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -31,6 +34,7 @@ from PySide6.QtWidgets import (
     QRadioButton,
     QScrollArea,
     QSlider,
+    QSpinBox,
     QSplitter,
     QTabWidget,
     QTreeWidget,
@@ -39,37 +43,52 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from batch_dialog import BatchExportDialog
 from qt_viewport import POINT_COLORS, ImageViewport
+from stabilizer import (
+    STABILIZE_MOTION_MODES,
+    STABILIZE_REF_MODES,
+    STABILIZE_ROI_MODES,
+    FrameStabilizer,
+    StabilizeFrameResult,
+    make_identity_result,
+)
 from rectifier_core import (
+    FRAME_NUMBERING_MODES,
+    IMAGE_FILE_EXTS,
     IMAGE_FORMATS,
     INTERPOLATION_MODES,
     REGION_PALETTE,
     STITCH_ALIGNMENTS,
     STITCH_DIRECTIONS,
     VIDEO_CODECS,
+    VIDEO_FILE_EXTS,
     MultiPlaneConfig,
     PlaneRegionConfig,
     VideoInfo,
+    VideoReader,
+    check_free_disk_gb,
     compose_stitched_frame,
     compute_cover_rect_uv,
     compute_output_geometry,
     compute_stitched_layout,
     estimate_export_sizes_gb,
+    estimate_frame_shift_px,
     estimate_native_density,
     export_multi_plane,
     export_rect_corners_in_source,
+    find_existing_frame_files,
+    make_red_cyan_overlay,
     order_points_clockwise,
-    probe_video,
-    read_video_frame,
+    read_image_unicode_safe,
     rectify_frame,
     resolve_export_rect_uv,
+    rotate_quad_clockwise,
     source_to_uv,
     validate_quad,
 )
 
 POINT_LABELS = ["1: 左上 (TL)", "2: 右上 (TR)", "3: 右下 (BR)", "4: 左下 (BL)"]
-HINT_STYLE = "color: #666666;"
-BLUE_STYLE = "color: #1565c0; font-weight: bold;"
 APP_QSS = """
 QGroupBox {
     font-weight: bold;
@@ -111,21 +130,56 @@ class _ExportBridge(QObject):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("斜槽视频透视畸变矫正工具 (支持单平面 / 多平面双区域展开 · PIVlab 无损导出)")
-        self.resize(1460, 900)
+        self.setWindowTitle("斜槽视频透视畸变矫正工具 (支持标定/实验双素材 · 单/多平面展开 · PIVlab 无损导出)")
+        self.resize(1480, 920)
         self.setMinimumSize(1160, 720)
         self.setStyleSheet(APP_QSS)
+        self.setAcceptDrops(True)
+
+        is_dark = self.palette().window().color().lightness() < 128
+        self._hint_style = "color: #a8b0b8;" if is_dark else "color: #666666;"
+        self._blue_style = "color: #64b5f6; font-weight: bold;" if is_dark else "color: #1565c0; font-weight: bold;"
+        self._teal_style = "color: #4db6ac;" if is_dark else "color: #00796b;"
+        self._warn_style = "color: #ffab91;" if is_dark else "color: #d84315;"
 
         self.video_info: Optional[VideoInfo] = None
+        self.video_reader: Optional[VideoReader] = None
         self.current_frame_idx = 0
         self.current_frame_bgr: Optional[np.ndarray] = None
+        self.single_ref_frame_bgr: Optional[np.ndarray] = None
+
+        self.calib_ref_path: str = ""
+        self.calib_video_info: Optional[VideoInfo] = None
+        self.calib_video_reader: Optional[VideoReader] = None
+        self.calib_ref_frame_idx = 0
+        self.calib_frame_bgr: Optional[np.ndarray] = None
+
         self.cancel_event = threading.Event()
         self.export_thread: Optional[threading.Thread] = None
         self.last_output_dir: Optional[str] = None
+        self._last_dir: str = ""
         self._updating_ui = True  # suppress change handlers while the UI is being built
 
         self.regions: list[PlaneRegionConfig] = [PlaneRegionConfig(name="区域1_斜槽")]
         self.active_region_idx = 0
+
+        self._stab_rois: list[list[float]] = []
+        self._preview_stabilizer: Optional[FrameStabilizer] = None
+        self._preview_stab_key: Optional[tuple] = None
+        self._stab_ref_cache: dict[tuple, np.ndarray] = {}
+
+        self._undo_stack: list[tuple] = []
+        self._redo_stack: list[tuple] = []
+        self._pending_snapshot: Optional[tuple] = None
+
+        self._scrub_timer = QTimer(self)
+        self._scrub_timer.setSingleShot(True)
+        self._scrub_timer.setInterval(35)
+        self._scrub_timer.timeout.connect(self._flush_scrub_frame)
+
+        self._play_timer = QTimer(self)
+        self._play_timer.timeout.connect(self._on_play_tick)
+        self._is_playing = False
 
         self._bridge = _ExportBridge()
         self._bridge.progress.connect(self._on_export_progress)
@@ -133,10 +187,12 @@ class MainWindow(QMainWindow):
         self._bridge.failed.connect(self._on_export_error)
 
         self._build_ui()
+        self._restore_preferences()
         self._updating_ui = False
         self._load_active_region_into_ui()
         self._refresh_region_tree()
         self._sync_canvas_regions()
+        self._update_toolbar_visibility()
         self._refresh_summary_labels()
 
     # ====================================================================== UI construction
@@ -154,11 +210,10 @@ class MainWindow(QMainWindow):
             cb.addItem(label, key)
         return cb
 
-    @staticmethod
-    def _hint(text: str) -> QLabel:
+    def _hint(self, text: str) -> QLabel:
         lb = QLabel(text)
         lb.setWordWrap(True)
-        lb.setStyleSheet(HINT_STYLE)
+        lb.setStyleSheet(self._hint_style)
         return lb
 
     def _group(self, title: str, parent_layout: QVBoxLayout) -> QVBoxLayout:
@@ -213,19 +268,50 @@ class MainWindow(QMainWindow):
         ll.setContentsMargins(0, 0, 0, 0)
 
         tb = QHBoxLayout()
-        btn_fit = QPushButton("适应窗口")
+        btn_fit = QPushButton("适应窗口 (F)")
         btn_fit.clicked.connect(self._fit_current_view)
-        self.chk_grid = QCheckBox("显示辅助网格")
+        self.chk_grid = QCheckBox("辅助网格")
         self.chk_grid.setChecked(True)
-        self.chk_loupe = QCheckBox("选点放大镜")
+        self.chk_loupe = QCheckBox("放大镜")
         self.chk_loupe.setChecked(True)
         self.chk_grid.toggled.connect(self._toggle_overlay)
         self.chk_loupe.toggled.connect(self._toggle_overlay)
+
+        self.cb_src_display = _NoWheelComboBox()
+        self.cb_src_display.addItem("显示: 实验视频", "video")
+        self.cb_src_display.addItem("显示: 标定参考(带标定板)", "calib")
+        self.cb_src_display.addItem("显示: 红青叠图(机位偏移检查)", "diff")
+        self.cb_src_display.currentIndexChanged.connect(self._on_src_display_changed)
+
+        self.btn_set_single_ref = QPushButton("设当前帧为对比基准")
+        self.btn_set_single_ref.setToolTip("在单视频模式下将当前帧存为参考帧，用于红青叠图检查机位是否碰歪")
+        self.btn_set_single_ref.clicked.connect(self._set_single_ref_frame)
+
+        self.cb_prev_source = _NoWheelComboBox()
+        self.cb_prev_source.addItem("预览: 实验视频", "video")
+        self.cb_prev_source.addItem("预览: 标定参考", "calib")
+        self.cb_prev_source.currentIndexChanged.connect(self._on_prev_source_changed)
+        self._set_calib_display_enabled(False)
+
+        self.btn_ruler = QPushButton("📏 测量尺")
+        self.btn_ruler.setCheckable(True)
+        self.btn_ruler.setToolTip("开启后在矫正预览图上按住左键拖拽测量像素与物理距离（右键/中键仍可平移）")
+        self.btn_ruler.toggled.connect(self._toggle_ruler)
+
         btn_prev = QPushButton("刷新当前区域预览")
         btn_prev.clicked.connect(lambda: self._refresh_region_preview(True))
         btn_stitch = QPushButton("刷新展开拼接预览")
         btn_stitch.clicked.connect(lambda: self._refresh_stitched_preview(True))
-        for w in (btn_fit, self.chk_grid, self.chk_loupe):
+
+        for w in (
+            btn_fit,
+            self.chk_grid,
+            self.chk_loupe,
+            self.cb_src_display,
+            self.btn_set_single_ref,
+            self.cb_prev_source,
+            self.btn_ruler,
+        ):
             tb.addWidget(w)
         tb.addStretch(1)
         tb.addWidget(btn_stitch)
@@ -233,9 +319,19 @@ class MainWindow(QMainWindow):
         ll.addLayout(tb)
 
         self.tabs = QTabWidget()
-        self.src_canvas = ImageViewport(interactive_points=True)
+        self.src_canvas = ImageViewport(
+            interactive_points=True,
+            empty_hint=(
+                "点击右侧「打开实验视频」或「打开标定照片/视频」（也支持直接拖入文件）\n\n"
+                "提示：可先加载带标定板的照片/视频选好 4 个锚点，再加载无标定板的正式实验视频预览与导出！\n"
+                "• 左键放置/拖动锚点（选中后可用方向键亚像素微调） | 滚轮缩放 | 右键平移 | Ctrl+Z 撤销"
+            ),
+        )
         self.src_canvas.pointsChanged.connect(self._on_canvas_points_changed)
         self.src_canvas.exportCornerChanged.connect(self._on_export_corner_dragged)
+        self.src_canvas.interactionStarted.connect(self._on_canvas_interaction_started)
+        self.src_canvas.interactionFinished.connect(self._on_canvas_interaction_finished)
+        self.src_canvas.stabRoisChanged.connect(self._on_stab_rois_changed)
         self.prev_canvas = ImageViewport(
             interactive_points=False, empty_hint="点击「刷新当前区域预览」查看当前选中区域的矩形矫正效果"
         )
@@ -243,30 +339,48 @@ class MainWindow(QMainWindow):
             interactive_points=False,
             empty_hint="启用至少 2 个区域并完成标定后，点击「刷新展开拼接预览」查看多平面展开拼接全景",
         )
-        self.tabs.addTab(self.src_canvas, "  1. 原视频选点 (多区域标注)  ")
+        self.tabs.addTab(self.src_canvas, "  1. 选点标定 (标定板/实验帧)  ")
         self.tabs.addTab(self.prev_canvas, "  2. 当前区域矫正预览  ")
         self.tabs.addTab(self.stitch_canvas, "  3. 多区域展开拼接预览  ")
         self.tabs.currentChanged.connect(self._on_tab_changed)
         ll.addWidget(self.tabs, 1)
 
         tl = QHBoxLayout()
-        b_prev = QPushButton("◀ 上一帧")
+        self.btn_play = QPushButton("▶ 播放")
+        self.btn_play.setToolTip("播放 / 暂停实验视频 (快捷键: Space)")
+        self.btn_play.clicked.connect(self._toggle_play)
+        b_back10 = QPushButton("« 10")
+        b_back10.setToolTip("后退 10 帧 (Shift+←)")
+        b_back10.clicked.connect(lambda: self._step_frame(-10))
+        b_prev = QPushButton("◀")
+        b_prev.setToolTip("上一帧 (←)")
         b_prev.clicked.connect(lambda: self._step_frame(-1))
-        b_next = QPushButton("下一帧 ▶")
+        b_next = QPushButton("▶")
+        b_next.setToolTip("下一帧 (→)")
         b_next.clicked.connect(lambda: self._step_frame(1))
+        b_fwd10 = QPushButton("10 »")
+        b_fwd10.setToolTip("前进 10 帧 (Shift+→)")
+        b_fwd10.clicked.connect(lambda: self._step_frame(10))
         self.frame_slider = QSlider(Qt.Orientation.Horizontal)
         self.frame_slider.setRange(0, 0)
         self.frame_slider.valueChanged.connect(self._on_slider_moved)
-        self.lbl_frame = QLabel("帧: 0 / 0")
-        self.lbl_frame.setMinimumWidth(110)
-        self.lbl_frame.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.frame_slider.sliderReleased.connect(self._flush_scrub_frame)
+        self.spn_frame = QSpinBox()
+        self.spn_frame.setRange(0, 0)
+        self.spn_frame.setFixedWidth(74)
+        self.spn_frame.setToolTip("输入帧号直接跳转")
+        self.spn_frame.valueChanged.connect(self._on_spin_frame_changed)
+        self.lbl_frame = QLabel("/ 0  (00:00.000)")
+        self.lbl_frame.setMinimumWidth(145)
         b_start = QPushButton("设为起始帧")
         b_start.clicked.connect(self._set_current_as_start)
         b_end = QPushButton("设为结束帧")
         b_end.clicked.connect(self._set_current_as_end)
-        tl.addWidget(b_prev)
-        tl.addWidget(b_next)
+        for w in (self.btn_play, b_back10, b_prev, b_next, b_fwd10):
+            tl.addWidget(w)
         tl.addWidget(self.frame_slider, 1)
+        tl.addWidget(QLabel("帧:"))
+        tl.addWidget(self.spn_frame)
         tl.addWidget(self.lbl_frame)
         tl.addWidget(b_start)
         tl.addWidget(b_end)
@@ -288,6 +402,7 @@ class MainWindow(QMainWindow):
         self._build_points_section(rl)
         self._build_geometry_section(rl)
         self._build_export_region_section(rl)
+        self._build_stabilize_section(rl)
         self._build_range_section(rl)
         self._build_export_settings_section(rl)
         self._build_run_section(rl)
@@ -296,21 +411,65 @@ class MainWindow(QMainWindow):
         split.addWidget(scroll)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 1)
-        split.setSizes([965, 495])
+        split.setSizes([985, 495])
 
-    # ---- 1. video ----
+    # ---- 1. video & calibration reference ----
     def _build_video_section(self, rl: QVBoxLayout) -> None:
-        lay = self._group("1. 视频文件 (GoPro Linear)", rl)
+        lay = self._group("1. 实验视频与标定参考 (GoPro Linear)", rl)
         row = QHBoxLayout()
-        btn = QPushButton("打开视频文件...")
+        btn = QPushButton("打开实验视频...")
         btn.clicked.connect(self._open_video)
-        self.lbl_video_path = QLabel("未加载视频")
+        self.lbl_video_path = QLabel("未加载实验视频")
         row.addWidget(btn)
         row.addWidget(self.lbl_video_path, 1)
         lay.addLayout(row)
         self.lbl_video_meta = QLabel("分辨率: --  |  帧率: --  |  总帧数: --")
-        self.lbl_video_meta.setStyleSheet(HINT_STYLE)
+        self.lbl_video_meta.setStyleSheet(self._hint_style)
         lay.addWidget(self.lbl_video_meta)
+
+        row_cal = QHBoxLayout()
+        btn_cal = QPushButton("打开标定照片/视频...")
+        btn_cal.setToolTip("可选：导入带标定板的单独照片或视频用于选点，正式实验视频无需含标定板")
+        btn_cal.clicked.connect(self._open_calib_ref)
+        self.btn_clear_calib = QPushButton("清除")
+        self.btn_clear_calib.setEnabled(False)
+        self.btn_clear_calib.clicked.connect(self._clear_calib_ref)
+        self.lbl_calib_path = QLabel("未单独加载 (直接用实验视频选点)")
+        self.lbl_calib_path.setStyleSheet(self._hint_style)
+        row_cal.addWidget(btn_cal)
+        row_cal.addWidget(self.btn_clear_calib)
+        row_cal.addWidget(self.lbl_calib_path, 1)
+        lay.addLayout(row_cal)
+
+        self.frm_calib_timeline = QWidget()
+        ct = QHBoxLayout(self.frm_calib_timeline)
+        ct.setContentsMargins(0, 0, 0, 0)
+        ct.addWidget(QLabel("标定视频帧:"))
+        b_cp = QPushButton("◀")
+        b_cp.setFixedWidth(28)
+        b_cp.clicked.connect(lambda: self._step_calib_frame(-1))
+        b_cn = QPushButton("▶")
+        b_cn.setFixedWidth(28)
+        b_cn.clicked.connect(lambda: self._step_calib_frame(1))
+        self.calib_slider = QSlider(Qt.Orientation.Horizontal)
+        self.calib_slider.setRange(0, 0)
+        self.calib_slider.valueChanged.connect(self._on_calib_slider_changed)
+        self.spn_calib_frame = QSpinBox()
+        self.spn_calib_frame.setRange(0, 0)
+        self.spn_calib_frame.setFixedWidth(68)
+        self.spn_calib_frame.valueChanged.connect(self._on_calib_spin_changed)
+        ct.addWidget(b_cp)
+        ct.addWidget(self.calib_slider, 1)
+        ct.addWidget(self.spn_calib_frame)
+        ct.addWidget(b_cn)
+        self.frm_calib_timeline.setVisible(False)
+        lay.addWidget(self.frm_calib_timeline)
+
+        self.lbl_res_warn = QLabel("")
+        self.lbl_res_warn.setWordWrap(True)
+        self.lbl_res_warn.setStyleSheet(self._warn_style)
+        self.lbl_res_warn.setVisible(False)
+        lay.addWidget(self.lbl_res_warn)
 
     # ---- 2. region manager ----
     def _build_region_manager_section(self, rl: QVBoxLayout) -> None:
@@ -360,7 +519,7 @@ class MainWindow(QMainWindow):
     def _build_points_section(self, rl: QVBoxLayout) -> None:
         lay = self._group("3. 当前区域锚点 (左上→右上→右下→左下)", rl)
         self.lbl_active_title = QLabel("当前编辑: 区域1_斜槽")
-        self.lbl_active_title.setStyleSheet(BLUE_STYLE)
+        self.lbl_active_title.setStyleSheet(self._blue_style)
         lay.addWidget(self.lbl_active_title)
 
         grid = QGridLayout()
@@ -384,6 +543,7 @@ class MainWindow(QMainWindow):
         r1 = QHBoxLayout()
         for text, fn in (
             ("自动顺时针排序", self._auto_order_points),
+            ("顺时针旋转90°", self._rotate_points_cw),
             ("撤销一点", self._undo_point),
             ("清空重选", self._clear_points),
         ):
@@ -392,9 +552,20 @@ class MainWindow(QMainWindow):
             r1.addWidget(b)
         r1.addStretch(1)
         lay.addLayout(r1)
+
+        r2 = QHBoxLayout()
         b_inh = QPushButton("承接上一区域转折线 (自动填 P1/P4)")
         b_inh.clicked.connect(self._inherit_prev_seam_points)
-        lay.addWidget(b_inh)
+        self.btn_undo = QPushButton("撤销 (Ctrl+Z)")
+        self.btn_undo.setEnabled(False)
+        self.btn_undo.clicked.connect(self._undo)
+        self.btn_redo = QPushButton("重做 (Ctrl+Y)")
+        self.btn_redo.setEnabled(False)
+        self.btn_redo.clicked.connect(self._redo)
+        r2.addWidget(b_inh, 1)
+        r2.addWidget(self.btn_undo)
+        r2.addWidget(self.btn_redo)
+        lay.addLayout(r2)
 
     # ---- 4. geometry ----
     def _build_geometry_section(self, rl: QVBoxLayout) -> None:
@@ -472,7 +643,7 @@ class MainWindow(QMainWindow):
 
         self.lbl_geom = QLabel("当前区域输出: 等待选择 4 个锚点")
         self.lbl_geom.setWordWrap(True)
-        self.lbl_geom.setStyleSheet(BLUE_STYLE)
+        self.lbl_geom.setStyleSheet(self._blue_style)
         lay.addWidget(self.lbl_geom)
 
         self._watch(
@@ -480,10 +651,10 @@ class MainWindow(QMainWindow):
             self.cb_ratio_axis, self.ed_ratio_px, self.ed_px_w, self.ed_px_h, self.cb_interp,
         )
 
-    # ---- 4b. export region ----
+    # ---- 5. export region ----
     def _build_export_region_section(self, rl: QVBoxLayout) -> None:
-        lay = self._group("4b. 导出区域 (可与矫正区域分开选择)", rl)
-        lay.addWidget(self._hint("锚点只用于标定(如A4纸)；导出范围可单独设定，不必局限于锚点围成的区域。"))
+        lay = self._group("5. 导出区域 (可与标定区域分开选择)", rl)
+        lay.addWidget(self._hint("锚点只用于标定(如标定板/A4纸)；导出范围可单独设定，不必局限于锚点围成的区域。"))
 
         self.grp_export, self.rb_export = self._make_radio_group(
             [("同标定区域 (可外扩边距)", "calib"), ("自定义导出区域", "custom")]
@@ -517,7 +688,7 @@ class MainWindow(QMainWindow):
         g.addWidget(
             self._hint(
                 "以标定矩形为参照 (0% ~ 100% = 标定矩形边界)。左/上 < 0% 或 右/下 > 100% 表示向标定区域外延伸，"
-                "也可在「1. 原视频选点」画面中拖动金色方块直接调整。"
+                "也可在「1. 选点标定」画面中拖动金色方块直接调整。"
             ),
             0, 0, 1, 4,
         )
@@ -541,9 +712,71 @@ class MainWindow(QMainWindow):
 
         self._watch(self.ed_mt, self.ed_mb, self.ed_ml, self.ed_mr, self.ed_ex_l, self.ed_ex_t, self.ed_ex_r, self.ed_ex_b)
 
-    # ---- 6. frame range ----
+    # ---- 6. camera shake stabilization ----
+    def _build_stabilize_section(self, rl: QVBoxLayout) -> None:
+        lay = self._group("6. 机位抖动矫正 / 稳像 (可选，单次重采样)", rl)
+        self.chk_stabilize = QCheckBox("启用机位抖动矫正 (静态背景锁定，单次重采样无损)")
+        self.chk_stabilize.toggled.connect(self._on_stabilize_toggled)
+        lay.addWidget(self.chk_stabilize)
+
+        self.frm_stab_opts = QWidget()
+        v = QVBoxLayout(self.frm_stab_opts)
+        v.setContentsMargins(14, 2, 0, 0)
+        v.setSpacing(5)
+        v.addWidget(self._hint("追踪斜槽外的静止背景特征，将每帧姿态单次合并进透视矩阵，不引入二次重采样。"))
+
+        g = QGridLayout()
+        g.setContentsMargins(0, 0, 0, 0)
+        self.cb_stab_motion = self._combo([(val, k) for k, val in STABILIZE_MOTION_MODES.items()])
+        self.cb_stab_ref = self._combo([(val, k) for k, val in STABILIZE_REF_MODES.items()])
+        self.cb_stab_roi_mode = self._combo([(val, k) for k, val in STABILIZE_ROI_MODES.items()])
+        self.cb_stab_roi_mode.currentIndexChanged.connect(self._on_stab_roi_mode_changed)
+        g.addWidget(QLabel("运动模型:"), 0, 0)
+        g.addWidget(self.cb_stab_motion, 0, 1)
+        g.addWidget(QLabel("锁定基准:"), 1, 0)
+        g.addWidget(self.cb_stab_ref, 1, 1)
+        g.addWidget(QLabel("静止参考区:"), 2, 0)
+        g.addWidget(self.cb_stab_roi_mode, 2, 1)
+        g.setColumnStretch(1, 1)
+        v.addLayout(g)
+
+        self.frm_stab_rois = QWidget()
+        rr = QHBoxLayout(self.frm_stab_rois)
+        rr.setContentsMargins(0, 0, 0, 0)
+        self.btn_draw_stab_roi = QPushButton("+ 框选静止背景区")
+        self.btn_draw_stab_roi.setCheckable(True)
+        self.btn_draw_stab_roi.setToolTip("开启后在「1. 选点标定」左键拖拽框选完全不动的支架/墙面/桌面")
+        self.btn_draw_stab_roi.toggled.connect(self._toggle_draw_stab_roi)
+        b_undo_roi = QPushButton("撤销一框")
+        b_undo_roi.clicked.connect(self._undo_stab_roi)
+        b_clr_roi = QPushButton("清空")
+        b_clr_roi.clicked.connect(self._clear_stab_rois)
+        self.lbl_stab_roi_count = QLabel("已框选 0 个静止区")
+        self.lbl_stab_roi_count.setStyleSheet(self._hint_style)
+        for w in (self.btn_draw_stab_roi, b_undo_roi, b_clr_roi, self.lbl_stab_roi_count):
+            rr.addWidget(w)
+        rr.addStretch(1)
+        self.frm_stab_rois.setVisible(False)
+        v.addWidget(self.frm_stab_rois)
+
+        tr = QHBoxLayout()
+        b_test_stab = QPushButton("测试当前帧稳像偏移")
+        b_test_stab.clicked.connect(self._test_current_stabilization)
+        self.lbl_stab_info = QLabel("未测试（切至预览页或红青叠图也会自动预览稳像）")
+        self.lbl_stab_info.setWordWrap(True)
+        self.lbl_stab_info.setStyleSheet(self._teal_style)
+        tr.addWidget(b_test_stab)
+        tr.addWidget(self.lbl_stab_info, 1)
+        v.addLayout(tr)
+
+        self.frm_stab_opts.setVisible(False)
+        lay.addWidget(self.frm_stab_opts)
+
+        self._watch(self.chk_stabilize, self.cb_stab_motion, self.cb_stab_ref, self.cb_stab_roi_mode)
+
+    # ---- 7. frame range & numbering ----
     def _build_range_section(self, rl: QVBoxLayout) -> None:
-        lay = self._group("6. 帧范围与色彩", rl)
+        lay = self._group("7. 帧范围与色彩", rl)
         row = QHBoxLayout()
         self.ed_start, self.ed_end, self.ed_step = self._edit("0", 72), self._edit("0", 72), self._edit("1", 52)
         for txt, ed in (("起始帧:", self.ed_start), ("结束帧:", self.ed_end), ("步长:", self.ed_step)):
@@ -551,13 +784,23 @@ class MainWindow(QMainWindow):
             row.addWidget(ed)
         row.addStretch(1)
         lay.addLayout(row)
+
+        nr = QHBoxLayout()
+        nr.addWidget(QLabel("图片帧号命名:"))
+        self.cb_frame_num = self._combo([(v, k) for k, v in FRAME_NUMBERING_MODES.items()])
+        nr.addWidget(self.cb_frame_num, 1)
+        lay.addLayout(nr)
+
         self.chk_gray = QCheckBox("转为 8 位灰度输出 (PIVlab 推荐：零精度损失，体积减至 1/3)")
         lay.addWidget(self.chk_gray)
-        self._watch(self.ed_start, self.ed_end, self.ed_step, self.chk_gray)
+        self.chk_valid_mask = QCheckBox("自动导出有效像素 Mask (PIVlab 屏蔽黑边)")
+        self.chk_valid_mask.setChecked(True)
+        lay.addWidget(self.chk_valid_mask)
+        self._watch(self.ed_start, self.ed_end, self.ed_step, self.cb_frame_num, self.chk_gray, self.chk_valid_mask)
 
-    # ---- 7. export settings ----
+    # ---- 8. export settings ----
     def _build_export_settings_section(self, rl: QVBoxLayout) -> None:
-        lay = self._group("7. 无损导出设置 (支持多平面独立 + 展开拼接)", rl)
+        lay = self._group("8. 无损导出设置 (支持多平面独立 + 展开拼接)", rl)
         row = QHBoxLayout()
         row.addWidget(QLabel("输出目录:"))
         self.ed_out_dir = QLineEdit()
@@ -586,7 +829,7 @@ class MainWindow(QMainWindow):
         lay.addLayout(r2)
         self.lbl_stitch = QLabel("")
         self.lbl_stitch.setWordWrap(True)
-        self.lbl_stitch.setStyleSheet("color: #00796b;")
+        self.lbl_stitch.setStyleSheet(self._teal_style)
         lay.addWidget(self.lbl_stitch)
 
         sep = QFrame()
@@ -606,7 +849,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.cb_codec)
         self.lbl_size_est = QLabel("预估磁盘占用: --")
         self.lbl_size_est.setWordWrap(True)
-        self.lbl_size_est.setStyleSheet("color: #d84315;")
+        self.lbl_size_est.setStyleSheet(self._warn_style)
         lay.addWidget(self.lbl_size_est)
 
         self._watch(
@@ -614,20 +857,25 @@ class MainWindow(QMainWindow):
             self.chk_images, self.cb_img_fmt, self.chk_video, self.cb_codec,
         )
 
-    # ---- 8. run ----
+    # ---- 9. run ----
     def _build_run_section(self, rl: QVBoxLayout) -> None:
-        lay = self._group("8. 执行导出", rl)
+        lay = self._group("9. 执行导出", rl)
         row = QHBoxLayout()
         self.btn_export = QPushButton("开始批量矫正并导出")
         self.btn_export.setStyleSheet("font-weight: bold;")
         self.btn_export.setMinimumHeight(34)
         self.btn_export.clicked.connect(self._start_export)
+        self.btn_batch = QPushButton("批量队列导出...")
+        self.btn_batch.setMinimumHeight(34)
+        self.btn_batch.setToolTip("复用当前标定参数，一次排队导出同机位的多组实验视频")
+        self.btn_batch.clicked.connect(self._open_batch_dialog)
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self._cancel_export)
         self.btn_open_out = QPushButton("打开目录")
         self.btn_open_out.clicked.connect(self._open_output_dir)
         row.addWidget(self.btn_export, 1)
+        row.addWidget(self.btn_batch)
         row.addWidget(self.btn_cancel)
         row.addWidget(self.btn_open_out)
         lay.addLayout(row)
@@ -635,7 +883,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setTextVisible(False)
         lay.addWidget(self.progress_bar)
-        self.lbl_status = QLabel("就绪。请先打开视频并选择 4 个锚点（双坡度斜槽可点击“双平面预设”）。")
+        self.lbl_status = QLabel("就绪。请先打开实验视频（或先打开带标定板的照片/视频选点）。")
         self.lbl_status.setWordWrap(True)
         lay.addWidget(self.lbl_status)
 
@@ -879,6 +1127,113 @@ class MainWindow(QMainWindow):
         self._sync_canvas_regions()
         self._refresh_summary_labels()
 
+    # ====================================================================== preferences & undo/redo
+
+    def _restore_preferences(self) -> None:
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
+        try:
+            s = QSettings("ChuteRectifier", "MainWindow")
+            geom = s.value("geometry")
+            if geom is not None:
+                self.restoreGeometry(geom)
+            self._last_dir = str(s.value("last_dir", "") or "")
+            if s.contains("grayscale"):
+                self.chk_gray.setChecked(bool(s.value("grayscale", False, type=bool)))
+            if s.contains("export_valid_mask"):
+                self.chk_valid_mask.setChecked(bool(s.value("export_valid_mask", True, type=bool)))
+            for cb, key in (
+                (self.cb_img_fmt, s.value("image_format", "")),
+                (self.cb_codec, s.value("video_codec", "")),
+                (self.cb_frame_num, s.value("frame_numbering", "")),
+            ):
+                if key:
+                    idx = cb.findData(str(key))
+                    if idx >= 0:
+                        cb.setCurrentIndex(idx)
+        except Exception:
+            pass
+
+    def _save_preferences(self) -> None:
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
+        try:
+            s = QSettings("ChuteRectifier", "MainWindow")
+            s.setValue("geometry", self.saveGeometry())
+            s.setValue("last_dir", self._last_dir)
+            s.setValue("grayscale", self.chk_gray.isChecked())
+            s.setValue("export_valid_mask", self.chk_valid_mask.isChecked())
+            s.setValue("image_format", self.cb_img_fmt.currentData())
+            s.setValue("video_codec", self.cb_codec.currentData())
+            s.setValue("frame_numbering", self.cb_frame_num.currentData())
+        except Exception:
+            pass
+
+    def _capture_snapshot(self) -> tuple:
+        reg = self._active_region()
+        return (
+            self.active_region_idx,
+            [[float(p[0]), float(p[1])] for p in reg.src_points],
+            reg.export_mode,
+            [float(x) for x in reg.export_rect],
+        )
+
+    def _update_undo_buttons(self) -> None:
+        self.btn_undo.setEnabled(bool(self._undo_stack))
+        self.btn_redo.setEnabled(bool(self._redo_stack))
+
+    def _push_undo_snapshot(self, snap: Optional[tuple] = None) -> None:
+        s = snap if snap is not None else self._capture_snapshot()
+        if self._undo_stack and self._undo_stack[-1] == s:
+            return
+        self._undo_stack.append(s)
+        if len(self._undo_stack) > 50:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        self._update_undo_buttons()
+
+    def _apply_snapshot(self, snap: tuple) -> None:
+        idx, pts, mode, rect = snap
+        if not (0 <= idx < len(self.regions)):
+            return
+        self.active_region_idx = idx
+        reg = self.regions[idx]
+        reg.src_points = [[float(p[0]), float(p[1])] for p in pts]
+        reg.export_mode = mode
+        reg.export_rect = [float(x) for x in rect]
+        self._load_active_region_into_ui()
+        self._refresh_region_tree()
+        self._refresh_summary_labels()
+
+    def _on_canvas_interaction_started(self) -> None:
+        self._pending_snapshot = self._capture_snapshot()
+
+    def _on_canvas_interaction_finished(self) -> None:
+        if self._pending_snapshot is not None:
+            if self._pending_snapshot != self._capture_snapshot():
+                self._push_undo_snapshot(self._pending_snapshot)
+            self._pending_snapshot = None
+
+    def _undo(self) -> None:
+        if not self._undo_stack:
+            return
+        cur = self._capture_snapshot()
+        snap = self._undo_stack.pop()
+        self._redo_stack.append(cur)
+        self._apply_snapshot(snap)
+        self._update_undo_buttons()
+        self._set_status("已撤销上一步锚点/导出区域操作。")
+
+    def _redo(self) -> None:
+        if not self._redo_stack:
+            return
+        cur = self._capture_snapshot()
+        snap = self._redo_stack.pop()
+        self._undo_stack.append(cur)
+        self._apply_snapshot(snap)
+        self._update_undo_buttons()
+        self._set_status("已重做锚点/导出区域操作。")
+
     def _inherit_prev_seam_points(self) -> None:
         """Pre-fill current region's shared seam vertices from the previous region."""
         if self.active_region_idx == 0:
@@ -888,12 +1243,15 @@ class MainWindow(QMainWindow):
         if len(prev_reg.src_points) != 4:
             QMessageBox.information(self, "提示", f"上一区域「{prev_reg.name}」尚未选满 4 个锚点。")
             return
+        self._push_undo_snapshot()
         pp = order_points_clockwise(prev_reg.src_points)
         direction = self.cb_stitch_dir.currentData() or "horizontal"
+        wh = self._get_active_source_wh()
+        iw = (wh[0] - 1) if wh else 1920
+        ih = (wh[1] - 1) if wh else 1080
         if direction == "horizontal":
             tr, br = pp[1], pp[2]
             dx = max(80.0, abs(pp[1][0] - pp[0][0]) * 0.8)
-            iw = self.video_info.width - 1 if self.video_info else 1920
             new_pts = [
                 [round(tr[0], 2), round(tr[1], 2)],
                 [round(min(iw, tr[0] + dx), 2), round(tr[1], 2)],
@@ -903,7 +1261,6 @@ class MainWindow(QMainWindow):
         else:
             bl, br = pp[3], pp[2]
             dy = max(80.0, abs(pp[3][1] - pp[0][1]) * 0.8)
-            ih = self.video_info.height - 1 if self.video_info else 1080
             new_pts = [
                 [round(bl[0], 2), round(bl[1], 2)],
                 [round(br[0], 2), round(br[1], 2)],
@@ -928,7 +1285,7 @@ class MainWindow(QMainWindow):
         self._refresh_summary_labels()
         self._set_status(f"已将全部区域的像素密度统一为 {cur.pixels_per_unit} px/{cur.physical_unit}。")
 
-    # ====================================================================== change handlers
+    # ====================================================================== change handlers & toolbar
 
     def _on_any_param_changed(self, *_args) -> None:
         if self._updating_ui:
@@ -936,6 +1293,147 @@ class MainWindow(QMainWindow):
         self._save_ui_to_active_region()
         self._refresh_region_tree()
         self._refresh_summary_labels()
+
+    # ---- stabilization handlers & live preview cache ----
+
+    def _invalidate_preview_stabilizer(self) -> None:
+        self._preview_stabilizer = None
+        self._preview_stab_key = None
+
+    def _sync_stab_roi_ui(self) -> None:
+        show = self.chk_stabilize.isChecked() and (self.cb_stab_roi_mode.currentData() == "custom_rois")
+        self.frm_stab_rois.setVisible(show)
+        self.lbl_stab_roi_count.setText(f"已框选 {len(self._stab_rois)} 个静止区")
+        self.src_canvas.set_stab_rois(self._stab_rois, show=show)
+        if not show and self.btn_draw_stab_roi.isChecked():
+            self.btn_draw_stab_roi.setChecked(False)
+
+    def _on_stabilize_toggled(self, checked: bool) -> None:
+        self.frm_stab_opts.setVisible(checked)
+        self._sync_stab_roi_ui()
+        if self._updating_ui:
+            return
+        tab = self.tabs.currentIndex()
+        if tab == 0 and self.cb_src_display.currentData() == "diff":
+            self._refresh_src_canvas(reset_view=False)
+        elif tab == 1:
+            self._refresh_region_preview(switch_tab=False)
+        elif tab == 2:
+            self._refresh_stitched_preview(switch_tab=False)
+
+    def _on_stab_roi_mode_changed(self, *_args) -> None:
+        self._sync_stab_roi_ui()
+        self._invalidate_preview_stabilizer()
+
+    def _toggle_draw_stab_roi(self, checked: bool) -> None:
+        self.src_canvas.set_drawing_stab_roi(checked)
+        if checked:
+            self.tabs.setCurrentIndex(0)
+            self._set_status("静止区框选已开启：请在左侧画面用左键拖拽框选静止背景（如支架/墙面/桌面）。")
+
+    def _on_stab_rois_changed(self, rois: list) -> None:
+        self._stab_rois = [[float(v) for v in r] for r in rois]
+        self._invalidate_preview_stabilizer()
+        self._sync_stab_roi_ui()
+
+    def _undo_stab_roi(self) -> None:
+        if self._stab_rois:
+            self._stab_rois.pop()
+            self._invalidate_preview_stabilizer()
+            self._sync_stab_roi_ui()
+
+    def _clear_stab_rois(self) -> None:
+        if self._stab_rois:
+            self._stab_rois.clear()
+            self._invalidate_preview_stabilizer()
+            self._sync_stab_roi_ui()
+
+    def _get_stab_reference_frame(self, cfg: MultiPlaneConfig) -> Optional[tuple[np.ndarray, int, tuple]]:
+        if (
+            cfg.stabilize_ref_mode == "calib_or_start"
+            and self.calib_frame_bgr is not None
+            and self.video_info is not None
+            and self.calib_frame_bgr.shape[:2] == (self.video_info.height, self.video_info.width)
+        ):
+            return self.calib_frame_bgr, -1, ("calib", self.calib_ref_path, self.calib_ref_frame_idx)
+        if self.video_info is None or self.video_reader is None:
+            return None
+        ref_idx = 0 if cfg.stabilize_ref_mode == "first_frame" else max(0, min(cfg.start_frame, self.video_info.frame_count - 1))
+        if ref_idx == self.current_frame_idx and self.current_frame_bgr is not None:
+            return self.current_frame_bgr, ref_idx, ("video", self.video_info.path, ref_idx)
+        cache_key = (self.video_info.path, ref_idx)
+        if cache_key not in self._stab_ref_cache:
+            try:
+                self._stab_ref_cache[cache_key] = self.video_reader.read(ref_idx)
+            except Exception:
+                return None
+        return self._stab_ref_cache[cache_key], ref_idx, ("video", self.video_info.path, ref_idx)
+
+    def _estimate_current_frame_stabilization(
+        self, cfg: Optional[MultiPlaneConfig] = None
+    ) -> Optional[tuple[StabilizeFrameResult, np.ndarray]]:
+        """Return (StabilizeFrameResult, ref_bgr) for current experiment frame, or None."""
+        if self.current_frame_bgr is None:
+            return None
+        if cfg is None:
+            cfg = self._build_multi_config()
+        ref_pack = self._get_stab_reference_frame(cfg)
+        if ref_pack is None:
+            return None
+        ref_bgr, ref_idx, ref_id = ref_pack
+        if ref_idx >= 0 and self.current_frame_idx == ref_idx:
+            return make_identity_result(), ref_bgr
+
+        enabled = [r for r in cfg.regions if r.enabled]
+        polys_key = tuple(
+            tuple((round(float(p[0]), 1), round(float(p[1]), 1)) for p in r.src_points)
+            for r in enabled
+        )
+        rois_key = tuple(tuple(round(float(v), 1) for v in r) for r in self._stab_rois)
+        key = (ref_id, cfg.stabilize_motion, cfg.stabilize_roi_mode, rois_key, polys_key)
+        if self._preview_stabilizer is None or self._preview_stab_key != key:
+            self._preview_stabilizer = FrameStabilizer(
+                ref_bgr,
+                motion=cfg.stabilize_motion,
+                roi_mode=cfg.stabilize_roi_mode,
+                exclude_polygons=[r.src_points for r in enabled],
+                custom_rois=self._stab_rois,
+                max_shift_px=cfg.stabilize_max_shift_px,
+            )
+            self._preview_stab_key = key
+        res = self._preview_stabilizer.estimate(self.current_frame_bgr, use_temporal_hint=False)
+        return res, ref_bgr
+
+    def _format_stab_info(self, res: StabilizeFrameResult) -> str:
+        if res.method == "identity":
+            return "当前帧即稳像基准帧 (位移 0.00 px)"
+        if res.fallback:
+            return "⚠ 当前帧静态背景特征不足，稳像回退（建议框选更多静止背景）"
+        return (
+            f"ΔX={res.dx_px:+.2f} px, ΔY={res.dy_px:+.2f} px, 旋转={res.rot_deg:+.2f}° | "
+            f"内点={res.inliers}, 残差={res.reproj_rmse_px:.2f} px ({res.method})"
+        )
+
+    def _test_current_stabilization(self) -> None:
+        if self.current_frame_bgr is None:
+            QMessageBox.information(self, "提示", "请先加载实验视频。")
+            return
+        cfg = self._build_multi_config()
+        out = self._estimate_current_frame_stabilization(cfg)
+        if out is None:
+            self.lbl_stab_info.setText("无法获取稳像基准帧。")
+            return
+        res, _ref_bgr = out
+        txt = self._format_stab_info(res)
+        self.lbl_stab_info.setText(txt)
+        self._set_status(f"稳像测试: {txt}")
+        tab = self.tabs.currentIndex()
+        if tab == 0 and self.cb_src_display.currentData() == "diff":
+            self._refresh_src_canvas(reset_view=False)
+        elif tab == 1:
+            self._refresh_region_preview(switch_tab=False)
+        elif tab == 2:
+            self._refresh_stitched_preview(switch_tab=False)
 
     def _on_size_mode_toggled(self, _button, checked: bool) -> None:
         if not checked:
@@ -954,11 +1452,57 @@ class MainWindow(QMainWindow):
             c.show_grid = g
             c.update()
 
+    def _toggle_ruler(self, checked: bool) -> None:
+        self.prev_canvas.set_ruler_enabled(checked)
+        self.stitch_canvas.set_ruler_enabled(checked)
+        if checked:
+            self._set_status("已开启物理测量尺：在预览图上按住左键拖动可测像素与物理距离（按 Esc 清除标尺）。")
+
+    def _set_calib_display_enabled(self, enabled: bool) -> None:
+        for cb in (self.cb_src_display, self.cb_prev_source):
+            idx = cb.findData("calib")
+            if idx >= 0:
+                item = cb.model().item(idx)
+                if item is not None:
+                    item.setEnabled(enabled)
+
+    def _update_toolbar_visibility(self) -> None:
+        tab = self.tabs.currentIndex()
+        is_src = tab == 0
+        self.chk_loupe.setVisible(is_src)
+        self.cb_src_display.setVisible(is_src)
+        self.btn_set_single_ref.setVisible(is_src and self.calib_frame_bgr is None)
+        self.cb_prev_source.setVisible(not is_src)
+        self.btn_ruler.setVisible(not is_src)
+
     def _on_tab_changed(self, idx: int) -> None:
+        self._update_toolbar_visibility()
         if idx == 1:
             self._refresh_region_preview(switch_tab=False)
         elif idx == 2:
             self._refresh_stitched_preview(switch_tab=False)
+
+    def _on_src_display_changed(self, *_args) -> None:
+        if self._updating_ui:
+            return
+        self._refresh_src_canvas(reset_view=False)
+
+    def _on_prev_source_changed(self, *_args) -> None:
+        if self._updating_ui:
+            return
+        tab = self.tabs.currentIndex()
+        if tab == 1:
+            self._refresh_region_preview(switch_tab=False)
+        elif tab == 2:
+            self._refresh_stitched_preview(switch_tab=False)
+
+    def _get_active_source_wh(self) -> Optional[tuple[int, int]]:
+        if self.calib_frame_bgr is not None:
+            h, w = self.calib_frame_bgr.shape[:2]
+            return w, h
+        if self.video_info is not None:
+            return self.video_info.width, self.video_info.height
+        return None
 
     # ====================================================================== export region
 
@@ -967,11 +1511,12 @@ class MainWindow(QMainWindow):
         self._save_ui_to_active_region()
         reg = self._active_region()
         self._update_export_mode_visibility(reg.export_mode)
+        wh = self._get_active_source_wh()
         if reg.export_mode == "custom" and all(abs(a - b) < 1e-9 for a, b in zip(reg.export_rect, [0, 0, 1, 1])):
             reg.export_rect = [-0.5, -0.5, 1.5, 1.5]
-            if self.video_info is not None and len(reg.src_points) == 4:
+            if wh is not None and len(reg.src_points) == 4:
                 try:
-                    reg.export_rect = compute_cover_rect_uv(reg, self.video_info.width, self.video_info.height)
+                    reg.export_rect = compute_cover_rect_uv(reg, wh[0], wh[1])
                 except Exception:
                     pass
             self._set_export_edits(reg.export_rect)
@@ -981,11 +1526,13 @@ class MainWindow(QMainWindow):
     def _export_cover_frame(self) -> None:
         self._save_ui_to_active_region()
         reg = self._active_region()
-        if self.video_info is None:
-            QMessageBox.information(self, "提示", "请先加载视频文件。")
+        wh = self._get_active_source_wh()
+        if wh is None:
+            QMessageBox.information(self, "提示", "请先加载视频或标定参考文件。")
             return
+        self._push_undo_snapshot()
         try:
-            reg.export_rect = compute_cover_rect_uv(reg, self.video_info.width, self.video_info.height)
+            reg.export_rect = compute_cover_rect_uv(reg, wh[0], wh[1])
         except Exception as exc:
             QMessageBox.warning(self, "无法计算", str(exc))
             return
@@ -1003,6 +1550,7 @@ class MainWindow(QMainWindow):
         self._set_status("导出区域已设为覆盖整个视频画面 (落在平面范围内的部分)；可拖动金色方块微调。")
 
     def _export_reset_to_calib(self) -> None:
+        self._push_undo_snapshot()
         reg = self._active_region()
         reg.export_rect = [0.0, 0.0, 1.0, 1.0]
         self._set_export_edits(reg.export_rect)
@@ -1044,55 +1592,359 @@ class MainWindow(QMainWindow):
         self._refresh_region_tree()
         self._refresh_summary_labels()
 
-    # ====================================================================== video & frames
+    # ====================================================================== video, calib ref & frames
+
+    @staticmethod
+    def _format_timecode(frame_idx: int, fps: float) -> str:
+        if fps <= 0:
+            return "00:00.000"
+        sec = max(0.0, float(frame_idx) / fps)
+        mins, rem = divmod(sec, 60.0)
+        hrs, mins = divmod(int(mins), 60)
+        if hrs > 0:
+            return f"{hrs:02d}:{int(mins):02d}:{rem:06.3f}"
+        return f"{int(mins):02d}:{rem:06.3f}"
+
+    def _update_frame_labels(self, idx: int) -> None:
+        if self.video_info is None:
+            self.lbl_frame.setText("/ 0  (00:00.000)")
+            return
+        max_f = max(0, self.video_info.frame_count - 1)
+        tc = self._format_timecode(idx, self.video_info.fps)
+        self.lbl_frame.setText(f"/ {max_f}  ({tc})")
+        self.spn_frame.blockSignals(True)
+        self.spn_frame.setValue(idx)
+        self.spn_frame.blockSignals(False)
+
+    def _update_resolution_warning(self) -> None:
+        if self.calib_frame_bgr is not None and self.video_info is not None:
+            ch, cw = self.calib_frame_bgr.shape[:2]
+            vw, vh = self.video_info.width, self.video_info.height
+            if (cw, ch) != (vw, vh):
+                self.lbl_res_warn.setText(
+                    f"⚠ 注意：标定参考 ({cw}×{ch}) 与实验视频 ({vw}×{vh}) 分辨率不一致！像素坐标可能错位。"
+                )
+                self.lbl_res_warn.setVisible(True)
+                return
+        self.lbl_res_warn.setVisible(False)
+
+    def _refresh_src_canvas(self, reset_view: bool = False) -> None:
+        mode = self.cb_src_display.currentData() or "video"
+        img: Optional[np.ndarray] = None
+        if mode == "calib" and self.calib_frame_bgr is not None:
+            img = self.calib_frame_bgr
+        elif mode == "diff":
+            ref = self.calib_frame_bgr if self.calib_frame_bgr is not None else self.single_ref_frame_bgr
+            cur = self.current_frame_bgr
+            if ref is not None and cur is not None:
+                if ref.shape[:2] != cur.shape[:2]:
+                    self._set_status("⚠ 标定参考与实验视频分辨率不一致，无法生成红青叠图对比。")
+                    img = cur
+                else:
+                    if self.chk_stabilize.isChecked():
+                        cfg = self._build_multi_config()
+                        out = self._estimate_current_frame_stabilization(cfg)
+                        if out is not None:
+                            stab_res, stab_ref = out
+                            self.lbl_stab_info.setText(self._format_stab_info(stab_res))
+                            cur_aligned = cv2.warpPerspective(
+                                cur, stab_res.M, (cur.shape[1], cur.shape[0]), flags=cv2.INTER_LINEAR
+                            )
+                            cmp_ref = stab_ref if stab_ref.shape[:2] == cur_aligned.shape[:2] else ref
+                            img = make_red_cyan_overlay(cmp_ref, cur_aligned)
+                            post_shift = estimate_frame_shift_px(cmp_ref, cur_aligned)
+                            post_txt = (
+                                f"稳像后残留 ΔX={post_shift[0]:+.2f}, ΔY={post_shift[1]:+.2f} px"
+                                if post_shift is not None
+                                else ""
+                            )
+                            self._set_status(
+                                f"红青叠图 (已稳像: 原偏移 ΔX={stab_res.dx_px:+.2f}, ΔY={stab_res.dy_px:+.2f} px, "
+                                f"旋转={stab_res.rot_deg:+.2f}° | {post_txt})"
+                            )
+                    if img is None:
+                        img = make_red_cyan_overlay(ref, cur)
+                        shift = estimate_frame_shift_px(ref, cur)
+                        if shift is not None:
+                            self._set_status(
+                                f"机位偏移检查 (红=参考, 青=当前帧): 估计全局位移 ΔX={shift[0]:+.2f} px, ΔY={shift[1]:+.2f} px"
+                            )
+                        else:
+                            self._set_status("机位偏移检查 (红=参考, 青=当前帧): 静止背景应呈灰色，重影说明机位发生移动。")
+            elif cur is not None:
+                img = cur
+                self._set_status("红青叠图提示：请先加载标定参考或在单视频模式下点击「设当前帧为对比基准」。")
+            elif ref is not None:
+                img = ref
+        if img is None:
+            img = self.current_frame_bgr if self.current_frame_bgr is not None else self.calib_frame_bgr
+        if img is not None:
+            self.src_canvas.set_image_bgr(img, reset_view=reset_view, reset_if_size_changed=True)
+
+    def _get_preview_frame_bgr(self) -> Optional[np.ndarray]:
+        src_mode = self.cb_prev_source.currentData() or "video"
+        if src_mode == "calib" and self.calib_frame_bgr is not None:
+            return self.calib_frame_bgr
+        if self.current_frame_bgr is not None:
+            return self.current_frame_bgr
+        return self.calib_frame_bgr
 
     def _open_video(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择 GoPro 斜槽视频", "", "视频文件 (*.mp4 *.mov *.avi *.mkv *.m4v *.mts *.mpg);;所有文件 (*.*)"
+            self,
+            "选择正式实验视频 (GoPro Linear)",
+            self._last_dir,
+            "视频文件 (*.mp4 *.mov *.avi *.mkv *.m4v *.mts *.mpg);;所有文件 (*.*)",
         )
-        if not path:
-            return
+        if path:
+            self._load_experiment_video_path(path)
+
+    def _load_experiment_video_path(self, path: str) -> None:
+        self._stop_play()
         try:
-            info = probe_video(path)
-            frame = read_video_frame(path, 0)
+            reader = VideoReader(path)
+            frame = reader.read(0)
         except Exception as exc:
             QMessageBox.critical(self, "加载失败", str(exc))
             return
+        if self.video_reader is not None:
+            self.video_reader.close()
+        self.video_reader = reader
+        info = reader.info
         self.video_info = info
         self.current_frame_idx = 0
         self.current_frame_bgr = frame
+        self.single_ref_frame_bgr = frame.copy()
+        self._stab_ref_cache.clear()
+        self._invalidate_preview_stabilizer()
+        self._last_dir = str(Path(path).parent)
+
         self.lbl_video_path.setText(Path(path).name)
+        self.lbl_video_path.setToolTip(path)
         self.lbl_video_meta.setText(
             f"分辨率: {info.width}×{info.height}  |  帧率: {info.fps:.3f} fps  |  "
             f"共 {info.frame_count} 帧 ({info.duration_sec:.1f}s)"
         )
+        max_f = max(0, info.frame_count - 1)
         self.frame_slider.blockSignals(True)
-        self.frame_slider.setRange(0, max(0, info.frame_count - 1))
+        self.frame_slider.setRange(0, max_f)
         self.frame_slider.setValue(0)
         self.frame_slider.blockSignals(False)
-        self.lbl_frame.setText(f"帧: 0 / {info.frame_count - 1}")
+        self.spn_frame.blockSignals(True)
+        self.spn_frame.setRange(0, max_f)
+        self.spn_frame.setValue(0)
+        self.spn_frame.blockSignals(False)
+        self._update_frame_labels(0)
+
         self.ed_start.setText("0")
-        self.ed_end.setText(str(max(0, info.frame_count - 1)))
+        self.ed_end.setText(str(max_f))
         self.ed_out_dir.setText(str(Path(path).parent / f"{Path(path).stem}_rectified"))
-        self.src_canvas.set_image_bgr(frame, reset_view=True)
-        self._set_status("视频加载成功。请为当前区域标注 4 个锚点（双坡度斜槽可点击「双平面预设」）。")
+
+        # Default preview source to experiment video; keep Tab 1 on calibration ref if loaded
+        prev_u = self._updating_ui
+        self._updating_ui = True
+        try:
+            self.cb_prev_source.setCurrentIndex(max(0, self.cb_prev_source.findData("video")))
+            if self.calib_frame_bgr is None:
+                self.cb_src_display.setCurrentIndex(max(0, self.cb_src_display.findData("video")))
+        finally:
+            self._updating_ui = prev_u
+
+        self._update_resolution_warning()
+        self._update_toolbar_visibility()
+        self._refresh_src_canvas(reset_view=(self.calib_frame_bgr is None))
+        tab = self.tabs.currentIndex()
+        if tab == 1:
+            self._refresh_region_preview(switch_tab=False)
+        elif tab == 2:
+            self._refresh_stitched_preview(switch_tab=False)
+        if self.calib_frame_bgr is not None:
+            self._set_status("实验视频已加载，已保留标定锚点；可切至预览页查看实验视频矫正效果或直接导出。")
+        else:
+            self._set_status("实验视频加载成功。请为当前区域标注 4 个锚点（双坡度斜槽可点击「双平面预设」）。")
         self._refresh_summary_labels()
 
+    def _open_calib_ref(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择标定照片或标定视频",
+            self._last_dir,
+            "标定照片或视频 (*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp *.mp4 *.mov *.avi *.mkv *.m4v *.mts *.mpg);;"
+            "图片 (*.jpg *.jpeg *.png *.tif *.tiff *.bmp *.webp);;"
+            "视频 (*.mp4 *.mov *.avi *.mkv *.m4v *.mts *.mpg);;所有文件 (*.*)",
+        )
+        if path:
+            self._load_calib_ref_path(path)
+
+    def _load_calib_ref_path(self, path: str) -> None:
+        ext = Path(path).suffix.lower()
+        new_reader: Optional[VideoReader] = None
+        new_info: Optional[VideoInfo] = None
+        try:
+            if ext in IMAGE_FILE_EXTS:
+                frame = read_image_unicode_safe(path)
+            else:
+                new_reader = VideoReader(path)
+                new_info = new_reader.info
+                frame = new_reader.read(0)
+        except Exception as exc:
+            if new_reader is not None:
+                new_reader.close()
+            QMessageBox.critical(self, "加载标定参考失败", str(exc))
+            return
+
+        if self.calib_video_reader is not None:
+            self.calib_video_reader.close()
+        self.calib_video_reader = new_reader
+        self.calib_video_info = new_info
+        self.calib_ref_path = path
+        self.calib_ref_frame_idx = 0
+        self.calib_frame_bgr = frame
+        self._invalidate_preview_stabilizer()
+        self._last_dir = str(Path(path).parent)
+
+        h, w = frame.shape[:2]
+        if new_info is not None:
+            max_cf = max(0, new_info.frame_count - 1)
+            self.lbl_calib_path.setText(f"{Path(path).name} ({w}×{h}, {new_info.frame_count}帧)")
+            self.calib_slider.blockSignals(True)
+            self.calib_slider.setRange(0, max_cf)
+            self.calib_slider.setValue(0)
+            self.calib_slider.blockSignals(False)
+            self.spn_calib_frame.blockSignals(True)
+            self.spn_calib_frame.setRange(0, max_cf)
+            self.spn_calib_frame.setValue(0)
+            self.spn_calib_frame.blockSignals(False)
+            self.frm_calib_timeline.setVisible(True)
+        else:
+            self.lbl_calib_path.setText(f"{Path(path).name} ({w}×{h} 照片)")
+            self.frm_calib_timeline.setVisible(False)
+        self.lbl_calib_path.setToolTip(path)
+        self.btn_clear_calib.setEnabled(True)
+        self._set_calib_display_enabled(True)
+
+        prev_u = self._updating_ui
+        self._updating_ui = True
+        try:
+            self.cb_src_display.setCurrentIndex(max(0, self.cb_src_display.findData("calib")))
+            if self.video_info is None:
+                self.cb_prev_source.setCurrentIndex(max(0, self.cb_prev_source.findData("calib")))
+        finally:
+            self._updating_ui = prev_u
+
+        self._update_resolution_warning()
+        self._update_toolbar_visibility()
+        self._refresh_src_canvas(reset_view=(self.src_canvas.frame_rgb is None))
+        tab = self.tabs.currentIndex()
+        if tab == 1:
+            self._refresh_region_preview(switch_tab=False)
+        elif tab == 2:
+            self._refresh_stitched_preview(switch_tab=False)
+        self._set_status("已加载标定参考（当前显示带标定板画面）：请选好 4 个锚点，并可随时预览或导出正式实验视频。")
+
+    def _clear_calib_ref(self) -> None:
+        if self.calib_video_reader is not None:
+            self.calib_video_reader.close()
+            self.calib_video_reader = None
+        self.calib_video_info = None
+        self.calib_ref_path = ""
+        self.calib_ref_frame_idx = 0
+        self.calib_frame_bgr = None
+        self._invalidate_preview_stabilizer()
+        self.frm_calib_timeline.setVisible(False)
+        self.lbl_calib_path.setText("未单独加载 (直接用实验视频选点)")
+        self.lbl_calib_path.setToolTip("")
+        self.btn_clear_calib.setEnabled(False)
+        self._set_calib_display_enabled(False)
+
+        prev_u = self._updating_ui
+        self._updating_ui = True
+        try:
+            self.cb_src_display.setCurrentIndex(max(0, self.cb_src_display.findData("video")))
+            self.cb_prev_source.setCurrentIndex(max(0, self.cb_prev_source.findData("video")))
+        finally:
+            self._updating_ui = prev_u
+
+        self._update_resolution_warning()
+        self._update_toolbar_visibility()
+        self._refresh_src_canvas(reset_view=False)
+        tab = self.tabs.currentIndex()
+        if tab == 1:
+            self._refresh_region_preview(switch_tab=False)
+        elif tab == 2:
+            self._refresh_stitched_preview(switch_tab=False)
+        self._set_status("已清除独立标定参考，切换回直接显示实验视频。")
+
+    def _load_calib_frame(self, idx: int) -> None:
+        if self.calib_video_reader is None or self.calib_video_info is None:
+            return
+        idx = max(0, min(int(idx), self.calib_video_info.frame_count - 1))
+        try:
+            frame = self.calib_video_reader.read(idx)
+        except Exception as exc:
+            self._set_status(f"读取标定视频第 {idx} 帧失败: {exc}")
+            return
+        self.calib_ref_frame_idx = idx
+        self.calib_frame_bgr = frame
+        self._invalidate_preview_stabilizer()
+        self.calib_slider.blockSignals(True)
+        self.calib_slider.setValue(idx)
+        self.calib_slider.blockSignals(False)
+        self.spn_calib_frame.blockSignals(True)
+        self.spn_calib_frame.setValue(idx)
+        self.spn_calib_frame.blockSignals(False)
+        if (self.cb_src_display.currentData() or "video") in ("calib", "diff"):
+            self._refresh_src_canvas(reset_view=False)
+        tab = self.tabs.currentIndex()
+        if tab == 1 and self.cb_prev_source.currentData() == "calib":
+            self._refresh_region_preview(switch_tab=False)
+        elif tab == 2 and self.cb_prev_source.currentData() == "calib":
+            self._refresh_stitched_preview(switch_tab=False)
+
+    def _on_calib_slider_changed(self, val: int) -> None:
+        if int(val) != self.calib_ref_frame_idx:
+            self._load_calib_frame(int(val))
+
+    def _on_calib_spin_changed(self, val: int) -> None:
+        if int(val) != self.calib_ref_frame_idx:
+            self._load_calib_frame(int(val))
+
+    def _step_calib_frame(self, delta: int) -> None:
+        if self.calib_video_info is None:
+            return
+        self._load_calib_frame(self.calib_ref_frame_idx + delta)
+
+    def _set_single_ref_frame(self) -> None:
+        if self.current_frame_bgr is None:
+            QMessageBox.information(self, "提示", "请先加载实验视频。")
+            return
+        self.single_ref_frame_bgr = self.current_frame_bgr.copy()
+        self._set_status(f"已将第 {self.current_frame_idx} 帧设为单视频红青对比基准帧。")
+        if self.cb_src_display.currentData() == "diff":
+            self._refresh_src_canvas(reset_view=False)
+
     def _load_frame(self, idx: int) -> None:
-        if self.video_info is None:
+        if self.video_info is None or self.video_reader is None:
             return
         idx = max(0, min(int(idx), self.video_info.frame_count - 1))
         if idx == self.current_frame_idx and self.current_frame_bgr is not None:
             return
         try:
-            frame = read_video_frame(self.video_info.path, idx)
+            frame = self.video_reader.read(idx)
         except Exception as exc:
+            self._stop_play()
             self._set_status(f"读取第 {idx} 帧失败: {exc}")
             return
         self.current_frame_idx = idx
         self.current_frame_bgr = frame
-        self.lbl_frame.setText(f"帧: {idx} / {self.video_info.frame_count - 1}")
-        self.src_canvas.set_image_bgr(frame, reset_view=False)
+        self._update_frame_labels(idx)
+        self.frame_slider.blockSignals(True)
+        self.frame_slider.setValue(idx)
+        self.frame_slider.blockSignals(False)
+
+        mode = self.cb_src_display.currentData() or "video"
+        if mode in ("video", "diff"):
+            self._refresh_src_canvas(reset_view=False)
         tab = self.tabs.currentIndex()
         if tab == 1:
             self._refresh_region_preview(switch_tab=False)
@@ -1102,17 +1954,58 @@ class MainWindow(QMainWindow):
     def _on_slider_moved(self, val: int) -> None:
         if self.video_info is None:
             return
+        self._update_frame_labels(int(val))
         if int(val) != self.current_frame_idx:
+            self._scrub_timer.start()
+
+    def _flush_scrub_frame(self) -> None:
+        self._scrub_timer.stop()
+        if self.video_info is not None:
+            self._load_frame(self.frame_slider.value())
+
+    def _on_spin_frame_changed(self, val: int) -> None:
+        if self.video_info is None:
+            return
+        if int(val) != self.current_frame_idx:
+            self._scrub_timer.stop()
             self._load_frame(int(val))
 
     def _step_frame(self, delta: int) -> None:
         if self.video_info is None:
             return
+        self._stop_play()
+        self._scrub_timer.stop()
         new_idx = max(0, min(self.current_frame_idx + delta, self.video_info.frame_count - 1))
-        self.frame_slider.blockSignals(True)
-        self.frame_slider.setValue(new_idx)
-        self.frame_slider.blockSignals(False)
         self._load_frame(new_idx)
+
+    def _toggle_play(self) -> None:
+        if self.video_info is None or self.video_reader is None:
+            return
+        if self._is_playing:
+            self._stop_play()
+            return
+        if self.current_frame_idx >= self.video_info.frame_count - 1:
+            self._load_frame(0)
+        fps = max(1.0, min(self.video_info.fps, 60.0))
+        self._is_playing = True
+        self.btn_play.setText("⏸ 暂停")
+        self._play_timer.start(max(16, int(round(1000.0 / fps))))
+
+    def _stop_play(self) -> None:
+        if self._is_playing:
+            self._is_playing = False
+            self._play_timer.stop()
+            self.btn_play.setText("▶ 播放")
+
+    def _on_play_tick(self) -> None:
+        if self.video_info is None:
+            self._stop_play()
+            return
+        if self.current_frame_idx >= self.video_info.frame_count - 1:
+            self._stop_play()
+            self._set_status("已播放至实验视频最后一帧。")
+            return
+        self._load_frame(self.current_frame_idx + 1)
 
     def _set_current_as_start(self) -> None:
         if self.video_info is not None:
@@ -1122,7 +2015,7 @@ class MainWindow(QMainWindow):
         if self.video_info is not None:
             self.ed_end.setText(str(self.current_frame_idx))
 
-    # ====================================================================== point editing
+    # ====================================================================== point editing & shortcuts
 
     def _on_canvas_points_changed(self, points: list) -> None:
         self._active_region().src_points = [[float(p[0]), float(p[1])] for p in points]
@@ -1153,6 +2046,7 @@ class MainWindow(QMainWindow):
                 return
         if pts == self._active_region().src_points:
             return
+        self._push_undo_snapshot()
         self._active_region().src_points = pts
         self.src_canvas.set_points(pts)
         self._refresh_region_tree()
@@ -1163,18 +2057,38 @@ class MainWindow(QMainWindow):
         if len(reg.src_points) != 4:
             QMessageBox.information(self, "提示", "请先为当前区域选择满 4 个锚点后再排序。")
             return
+        self._push_undo_snapshot()
         ordered = order_points_clockwise(reg.src_points)
         self.src_canvas.set_points(ordered)
         self._on_canvas_points_changed(ordered)
 
+    def _rotate_points_cw(self) -> None:
+        reg = self._active_region()
+        if len(reg.src_points) != 4:
+            QMessageBox.information(self, "提示", "请先为当前区域选择满 4 个锚点后再旋转。")
+            return
+        self._push_undo_snapshot()
+        rotated = rotate_quad_clockwise(reg.src_points)
+        reg.physical_width, reg.physical_height = reg.physical_height, reg.physical_width
+        reg.ratio_w, reg.ratio_h = reg.ratio_h, reg.ratio_w
+        reg.pixel_width, reg.pixel_height = reg.pixel_height, reg.pixel_width
+        reg.src_points = rotated
+        self._load_active_region_into_ui()
+        self._refresh_region_tree()
+        self._refresh_summary_labels()
+        self._set_status("已顺时针旋转锚点 90°（并同步互换目标矩形宽高）。")
+
     def _undo_point(self) -> None:
         reg = self._active_region()
         if reg.src_points:
+            self._push_undo_snapshot()
             reg.src_points.pop()
             self.src_canvas.set_points(reg.src_points)
             self._on_canvas_points_changed(reg.src_points)
 
     def _clear_points(self) -> None:
+        if self._active_region().src_points:
+            self._push_undo_snapshot()
         self._active_region().src_points = []
         self.src_canvas.set_points([])
         self._on_canvas_points_changed([])
@@ -1191,6 +2105,97 @@ class MainWindow(QMainWindow):
             return
         density = estimate_native_density(order_points_clockwise(reg.src_points), pw, ph)
         self.ed_ppu.setText(str(density))  # triggers save + refresh
+
+    def keyPressEvent(self, event) -> None:
+        mods = event.modifiers()
+        key = event.key()
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        focus_in_input = isinstance(QApplication.focusWidget(), (QLineEdit, QAbstractSpinBox))
+
+        if ctrl and key == Qt.Key.Key_Z:
+            if shift:
+                self._redo()
+            else:
+                self._undo()
+            return
+        if ctrl and key == Qt.Key.Key_Y:
+            self._redo()
+            return
+        if ctrl and key == Qt.Key.Key_S:
+            self._save_config()
+            return
+        if ctrl and key == Qt.Key.Key_O:
+            self._open_video()
+            return
+
+        if key == Qt.Key.Key_Escape:
+            if self.tabs.currentIndex() == 0:
+                if self.btn_draw_stab_roi.isChecked():
+                    self.btn_draw_stab_roi.setChecked(False)
+                else:
+                    self.src_canvas.clear_selected_point()
+            elif self.tabs.currentIndex() == 1:
+                self.prev_canvas.clear_ruler()
+            else:
+                self.stitch_canvas.clear_ruler()
+            return
+
+        if focus_in_input:
+            super().keyPressEvent(event)
+            return
+
+        if key == Qt.Key.Key_Space:
+            self._toggle_play()
+            return
+        if key == Qt.Key.Key_F:
+            self._fit_current_view()
+            return
+        if key in (Qt.Key.Key_1, Qt.Key.Key_2, Qt.Key.Key_3):
+            self.tabs.setCurrentIndex(key - Qt.Key.Key_1)
+            return
+
+        if key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
+            if self.tabs.currentIndex() == 0 and self.src_canvas.selected_pt_idx is not None:
+                step = 0.1 if shift else (2.0 if ctrl else 0.5)
+                dx = (-step if key == Qt.Key.Key_Left else (step if key == Qt.Key.Key_Right else 0.0))
+                dy = (-step if key == Qt.Key.Key_Up else (step if key == Qt.Key.Key_Down else 0.0))
+                self._push_undo_snapshot()
+                self.src_canvas.nudge_selected_point(dx, dy)
+                return
+            if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+                f_step = 10 if shift else 1
+                self._step_frame(-f_step if key == Qt.Key.Key_Left else f_step)
+                return
+
+        super().keyPressEvent(event)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile():
+                    ext = Path(url.toLocalFile()).suffix.lower()
+                    if ext == ".json" or ext in IMAGE_FILE_EXTS or ext in VIDEO_FILE_EXTS:
+                        event.acceptProposedAction()
+                        return
+        event.ignore()
+
+    def dropEvent(self, event) -> None:
+        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        if not paths:
+            return
+        videos = [p for p in paths if Path(p).suffix.lower() in VIDEO_FILE_EXTS]
+        if len(videos) >= 2:
+            self._open_batch_dialog(initial_videos=videos)
+            return
+        for p in paths:
+            ext = Path(p).suffix.lower()
+            if ext == ".json":
+                self._load_config_path(p)
+            elif ext in IMAGE_FILE_EXTS:
+                self._load_calib_ref_path(p)
+            elif ext in VIDEO_FILE_EXTS:
+                self._load_experiment_video_path(p)
 
     # ====================================================================== config
 
@@ -1211,6 +2216,15 @@ class MainWindow(QMainWindow):
             export_stitched=self.chk_stitched.isChecked(),
             stitch_direction=self.cb_stitch_dir.currentData() or "horizontal",
             stitch_align=self.cb_stitch_align.currentData() or "auto_seam",
+            frame_numbering=self.cb_frame_num.currentData() or "sequential",
+            export_valid_mask=self.chk_valid_mask.isChecked(),
+            calibration_reference_path=self.calib_ref_path,
+            calibration_reference_frame=self.calib_ref_frame_idx,
+            stabilize_enabled=self.chk_stabilize.isChecked(),
+            stabilize_motion=self.cb_stab_motion.currentData() or "rigid",
+            stabilize_ref_mode=self.cb_stab_ref.currentData() or "calib_or_start",
+            stabilize_roi_mode=self.cb_stab_roi_mode.currentData() or "auto_outside",
+            stabilize_rois=[list(r) for r in self._stab_rois],
         )
 
     def _apply_multi_config_to_ui(self, cfg: MultiPlaneConfig) -> None:
@@ -1222,36 +2236,58 @@ class MainWindow(QMainWindow):
             for cb, key in (
                 (self.cb_interp, cfg.interpolation), (self.cb_img_fmt, cfg.image_format),
                 (self.cb_codec, cfg.video_codec), (self.cb_stitch_dir, cfg.stitch_direction),
-                (self.cb_stitch_align, cfg.stitch_align),
+                (self.cb_stitch_align, cfg.stitch_align), (self.cb_frame_num, cfg.frame_numbering),
+                (self.cb_stab_motion, cfg.stabilize_motion), (self.cb_stab_ref, cfg.stabilize_ref_mode),
+                (self.cb_stab_roi_mode, cfg.stabilize_roi_mode),
             ):
                 cb.setCurrentIndex(max(0, cb.findData(key)))
             self.chk_gray.setChecked(cfg.grayscale)
+            self.chk_valid_mask.setChecked(cfg.export_valid_mask)
             self.chk_images.setChecked(cfg.export_images)
             self.chk_video.setChecked(cfg.export_video)
             self.chk_separate.setChecked(cfg.export_separate_regions)
             self.chk_stitched.setChecked(cfg.export_stitched)
+            self.chk_stabilize.setChecked(cfg.stabilize_enabled)
+            self.frm_stab_opts.setVisible(cfg.stabilize_enabled)
+            self._stab_rois = [[float(v) for v in r] for r in (cfg.stabilize_rois or []) if len(r) == 4]
+            self.ed_step.setText(str(max(1, int(cfg.frame_step))))
+            if self.video_info is None:
+                self.ed_start.setText(str(max(0, int(cfg.start_frame))))
+                self.ed_end.setText(str(max(0, int(cfg.end_frame))))
         finally:
             self._updating_ui = prev
+        self._invalidate_preview_stabilizer()
+        self._sync_stab_roi_ui()
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._update_undo_buttons()
         self._load_active_region_into_ui()
         self._refresh_region_tree()
         self._refresh_summary_labels()
 
     def _save_config(self) -> None:
+        default_path = str(Path(self._last_dir) / "chute_multiplane_calibration.json") if self._last_dir else "chute_multiplane_calibration.json"
         path, _ = QFileDialog.getSaveFileName(
-            self, "保存标定配置 (支持单区域与多平面)", "chute_multiplane_calibration.json", "JSON 配置文件 (*.json)"
+            self, "保存标定配置 (支持单区域与多平面)", default_path, "JSON 配置文件 (*.json)"
         )
         if not path:
             return
+        self._last_dir = str(Path(path).parent)
         cfg = self._build_multi_config()
         Path(path).write_text(json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
         self._set_status(f"标定配置已保存: {Path(path).name}")
 
     def _load_config(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "加载标定配置", "", "JSON 配置文件 (*.json);;所有文件 (*.*)")
-        if not path:
-            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "加载标定配置", self._last_dir, "JSON 配置文件 (*.json);;所有文件 (*.*)"
+        )
+        if path:
+            self._load_config_path(path)
+
+    def _load_config_path(self, path: str) -> None:
         try:
             cfg = MultiPlaneConfig.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+            self._last_dir = str(Path(path).parent)
             self._apply_multi_config_to_ui(cfg)
             self._set_status(f"已加载标定配置 ({len(cfg.regions)} 个区域): {Path(path).name}")
         except Exception as exc:
@@ -1346,16 +2382,28 @@ class MainWindow(QMainWindow):
     # ====================================================================== preview
 
     def _refresh_region_preview(self, switch_tab: bool = True) -> None:
-        if self.current_frame_bgr is None:
+        frame = self._get_preview_frame_bgr()
+        if frame is None:
             if switch_tab:
-                QMessageBox.information(self, "提示", "请先加载视频文件。")
+                QMessageBox.information(self, "提示", "请先加载实验视频或标定参考文件。")
             return
         cfg = self._build_multi_config()
         reg = cfg.regions[self.active_region_idx]
+        stab_m: Optional[np.ndarray] = None
+        if cfg.stabilize_enabled and (self.cb_prev_source.currentData() or "video") == "video" and frame is self.current_frame_bgr:
+            try:
+                out = self._estimate_current_frame_stabilization(cfg)
+                if out is not None:
+                    stab_res, _ = out
+                    stab_m = stab_res.M
+                    self.lbl_stab_info.setText(self._format_stab_info(stab_res))
+            except Exception:
+                stab_m = None
         try:
             geom = compute_output_geometry(reg, ensure_even_for_video=cfg.export_video)
+            h_use = geom["H"].astype(np.float64) @ stab_m if stab_m is not None else geom["H"]
             rect = rectify_frame(
-                self.current_frame_bgr, H=geom["H"], out_w=geom["out_w"], out_h=geom["out_h"],
+                frame, H=h_use, out_w=geom["out_w"], out_h=geom["out_h"],
                 interpolation=cfg.interpolation, grayscale=cfg.grayscale,
             )
         except Exception as exc:
@@ -1365,29 +2413,43 @@ class MainWindow(QMainWindow):
         self.prev_canvas.preview_inner_quad = geom["dst_quad"]
         self.prev_canvas.seam_lines = []
         self.prev_canvas.region_boxes = []
-        self.prev_canvas.set_image_bgr(rect, reset_view=True)
+        self.prev_canvas.set_ruler_scale(geom["unit_per_pixel"], geom["unit"])
+        self.prev_canvas.set_image_bgr(rect, reset_view=False, reset_if_size_changed=True)
         if switch_tab:
             self.tabs.setCurrentIndex(1)
 
     def _refresh_stitched_preview(self, switch_tab: bool = True) -> None:
-        if self.current_frame_bgr is None:
+        frame = self._get_preview_frame_bgr()
+        if frame is None:
             if switch_tab:
-                QMessageBox.information(self, "提示", "请先加载视频文件。")
+                QMessageBox.information(self, "提示", "请先加载实验视频或标定参考文件。")
             return
         cfg = self._build_multi_config()
         enabled = [r for r in cfg.regions if r.enabled]
+        stab_m: Optional[np.ndarray] = None
+        if cfg.stabilize_enabled and (self.cb_prev_source.currentData() or "video") == "video" and frame is self.current_frame_bgr:
+            try:
+                out = self._estimate_current_frame_stabilization(cfg)
+                if out is not None:
+                    stab_res, _ = out
+                    stab_m = stab_res.M
+                    self.lbl_stab_info.setText(self._format_stab_info(stab_res))
+            except Exception:
+                stab_m = None
         try:
             layout = compute_stitched_layout(
                 enabled, direction=cfg.stitch_direction, align=cfg.stitch_align,
                 ensure_even_for_video=cfg.export_video,
             )
-            parts = [
-                rectify_frame(
-                    self.current_frame_bgr, H=pl["geom"]["H"], out_w=pl["geom"]["out_w"], out_h=pl["geom"]["out_h"],
-                    interpolation=cfg.interpolation, grayscale=cfg.grayscale,
+            parts = []
+            for pl in layout["placements"]:
+                h_use = pl["geom"]["H"].astype(np.float64) @ stab_m if stab_m is not None else pl["geom"]["H"]
+                parts.append(
+                    rectify_frame(
+                        frame, H=h_use, out_w=pl["geom"]["out_w"], out_h=pl["geom"]["out_h"],
+                        interpolation=cfg.interpolation, grayscale=cfg.grayscale,
+                    )
                 )
-                for pl in layout["placements"]
-            ]
             stitched = compose_stitched_frame(parts, layout, grayscale=cfg.grayscale)
         except Exception as exc:
             if switch_tab:
@@ -1400,14 +2462,60 @@ class MainWindow(QMainWindow):
             (pl["name"], pl["x"], pl["y"], pl["w"], pl["h"], REGION_PALETTE[idx % len(REGION_PALETTE)])
             for idx, pl in enumerate(layout["placements"])
         ]
-        self.stitch_canvas.set_image_bgr(stitched, reset_view=True)
+        self.stitch_canvas.set_ruler_scale(layout["unified_unit_per_pixel"], layout["unified_unit"])
+        self.stitch_canvas.set_image_bgr(stitched, reset_view=False, reset_if_size_changed=True)
         if switch_tab:
             self.tabs.setCurrentIndex(2)
 
-    # ====================================================================== export
+    # ====================================================================== export & batch
+
+    def _validate_config_for_export(self) -> Optional[MultiPlaneConfig]:
+        cfg = self._build_multi_config()
+        enabled = [r for r in cfg.regions if r.enabled]
+        if not enabled:
+            QMessageBox.warning(self, "无启用区域", "请至少启用 1 个区域。")
+            return None
+        for r in enabled:
+            ok, msg = validate_quad(r.src_points)
+            if not ok:
+                QMessageBox.warning(self, "锚点无效", f"区域「{r.name}」: {msg}")
+                return None
+        if not cfg.export_images and not cfg.export_video:
+            QMessageBox.warning(self, "未选择输出格式", "请至少勾选“导出无损图片序列”或“导出视频文件”。")
+            return None
+        is_multi = len(enabled) >= 2
+        if is_multi and not cfg.export_separate_regions and not cfg.export_stitched:
+            QMessageBox.warning(self, "未选择多平面方案", "请至少勾选“方案 A（分别导出各区域）”或“方案 B（导出展开拼接全景）”。")
+            return None
+        try:
+            for r in enabled:
+                compute_output_geometry(r, ensure_even_for_video=cfg.export_video)
+            if is_multi and cfg.export_stitched:
+                compute_stitched_layout(
+                    enabled, direction=cfg.stitch_direction, align=cfg.stitch_align,
+                    ensure_even_for_video=cfg.export_video,
+                )
+        except Exception as exc:
+            QMessageBox.warning(self, "参数错误", str(exc))
+            return None
+        return cfg
+
+    def _open_batch_dialog(self, initial_videos: Optional[list[str]] = None) -> None:
+        cfg = self._validate_config_for_export()
+        if cfg is None:
+            return
+        init_list = list(initial_videos) if initial_videos else ([self.video_info.path] if self.video_info else None)
+        dlg = BatchExportDialog(
+            self,
+            base_config=cfg,
+            ref_resolution=self._get_active_source_wh(),
+            initial_videos=init_list,
+            default_out_root="",
+        )
+        dlg.exec()
 
     def _choose_output_dir(self) -> None:
-        d = QFileDialog.getExistingDirectory(self, "选择导出目录")
+        d = QFileDialog.getExistingDirectory(self, "选择导出目录", self.ed_out_dir.text().strip() or self._last_dir)
         if d:
             self.ed_out_dir.setText(d)
 
@@ -1419,44 +2527,93 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "输出目录尚不存在。")
 
     def _start_export(self) -> None:
+        self._stop_play()
         if self.video_info is None:
-            QMessageBox.warning(self, "未加载视频", "请先打开需要矫正的视频文件。")
+            QMessageBox.warning(self, "未加载实验视频", "请先打开需要导出矫正的实验视频文件。")
             return
-        cfg = self._build_multi_config()
-        enabled = [r for r in cfg.regions if r.enabled]
-        if not enabled:
-            QMessageBox.warning(self, "无启用区域", "请至少启用 1 个区域。")
-            return
-        for r in enabled:
-            ok, msg = validate_quad(r.src_points)
-            if not ok:
-                QMessageBox.warning(self, "锚点无效", f"区域「{r.name}」: {msg}")
-                return
-        if not cfg.export_images and not cfg.export_video:
-            QMessageBox.warning(self, "未选择输出格式", "请至少勾选“导出无损图片序列”或“导出视频文件”。")
-            return
-        is_multi = len(enabled) >= 2
-        if is_multi and not cfg.export_separate_regions and not cfg.export_stitched:
-            QMessageBox.warning(self, "未选择多平面方案", "请至少勾选“方案 A（分别导出各区域）”或“方案 B（导出展开拼接全景）”。")
+        cfg = self._validate_config_for_export()
+        if cfg is None:
             return
         out_dir = self.ed_out_dir.text().strip()
         if not out_dir:
             QMessageBox.warning(self, "未设置输出目录", "请选择输出文件夹。")
             return
-        try:
-            for r in enabled:
-                compute_output_geometry(r, ensure_even_for_video=cfg.export_video)
-            if is_multi and cfg.export_stitched:
-                compute_stitched_layout(
-                    enabled, direction=cfg.stitch_direction, align=cfg.stitch_align,
-                    ensure_even_for_video=cfg.export_video,
+
+        if self.calib_frame_bgr is not None:
+            ch, cw = self.calib_frame_bgr.shape[:2]
+            if (cw, ch) != (self.video_info.width, self.video_info.height):
+                ans = QMessageBox.question(
+                    self,
+                    "分辨率不一致警告",
+                    f"标定参考 ({cw}×{ch}) 与实验视频 ({self.video_info.width}×{self.video_info.height}) 分辨率不一致。\n"
+                    "是否仍继续导出？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
                 )
-        except Exception as exc:
-            QMessageBox.warning(self, "参数错误", str(exc))
-            return
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+
+        # Pre-export disk space check
+        enabled = [r for r in cfg.regions if r.enabled]
+        is_multi = len(enabled) >= 2
+        s = max(0, min(cfg.start_frame, self.video_info.frame_count - 1))
+        e = max(s, min(cfg.end_frame, self.video_info.frame_count - 1))
+        n_frames = (e - s) // max(1, cfg.frame_step) + 1
+        est_total_gb = 0.0
+        if cfg.export_separate_regions or not is_multi:
+            for r in enabled:
+                g = compute_output_geometry(r, ensure_even_for_video=cfg.export_video)
+                est_total_gb += estimate_export_sizes_gb(
+                    g["out_w"], g["out_h"], n_frames, cfg.grayscale, cfg.export_images,
+                    cfg.image_format, cfg.export_video, cfg.video_codec,
+                )["total_gb"]
+        if is_multi and cfg.export_stitched:
+            layout = compute_stitched_layout(
+                enabled, direction=cfg.stitch_direction, align=cfg.stitch_align,
+                ensure_even_for_video=cfg.export_video,
+            )
+            est_total_gb += estimate_export_sizes_gb(
+                layout["out_w"], layout["out_h"], n_frames, cfg.grayscale, cfg.export_images,
+                cfg.image_format, cfg.export_video, cfg.video_codec,
+            )["total_gb"]
+        free_gb = check_free_disk_gb(out_dir)
+        if free_gb is not None and est_total_gb > 0.05 and free_gb < est_total_gb * 1.05:
+            ans = QMessageBox.question(
+                self,
+                "磁盘空间不足预警",
+                f"预估需要约 {est_total_gb:.2f} GB，当前目标盘剩余 {free_gb:.2f} GB。\n是否仍继续导出？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
+        # Pre-export old frame sequence check
+        if cfg.export_images:
+            old_frames = find_existing_frame_files(out_dir)
+            if old_frames:
+                ans = QMessageBox.question(
+                    self,
+                    "输出目录已有旧图像序列",
+                    f"检测到输出目录中已存在 {len(old_frames)} 个旧帧文件 (frame_*.tif/png)。\n"
+                    "• 是 (Yes)：先清空旧帧再导出（推荐，防止混入 PIVlab）\n"
+                    "• 否 (No)：直接覆盖写入\n"
+                    "• 取消 (Cancel)：放弃本次导出",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Yes,
+                )
+                if ans == QMessageBox.StandardButton.Cancel:
+                    return
+                if ans == QMessageBox.StandardButton.Yes:
+                    for fp in old_frames:
+                        try:
+                            fp.unlink()
+                        except Exception:
+                            pass
 
         self.cancel_event.clear()
         self.btn_export.setEnabled(False)
+        self.btn_batch.setEnabled(False)
         self.btn_cancel.setEnabled(True)
         self.progress_bar.setValue(0)
         self._set_status("正在初始化导出任务...")
@@ -1488,6 +2645,7 @@ class MainWindow(QMainWindow):
 
     def _on_export_done(self, result: dict) -> None:
         self.btn_export.setEnabled(True)
+        self.btn_batch.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.last_output_dir = result["output_dir"]
         if result["cancelled"]:
@@ -1503,6 +2661,8 @@ class MainWindow(QMainWindow):
                 details.append(f"    图片: {Path(rr['image_sequence_dir']).name}")
             if rr.get("video_file"):
                 details.append(f"    视频: {Path(rr['video_file']).name}")
+            if rr.get("pivlab_mask_file"):
+                details.append(f"    掩膜: {Path(rr['pivlab_mask_file']).name}")
         st = result.get("stitched")
         if st:
             ow, oh = st["output_resolution"]
@@ -1513,15 +2673,25 @@ class MainWindow(QMainWindow):
                 details.append(f"    视频: {Path(st['video_file']).name}")
             if st.get("pivlab_mask_file"):
                 details.append(f"    掩膜: {Path(st['pivlab_mask_file']).name}")
+        stab = result.get("stabilization")
+        if stab:
+            details.append(
+                f"• 机位抖动矫正 ({stab['motion']}, 最大偏移={stab['max_shift_px']} px, "
+                f"最大旋转={stab['max_rot_deg']}°, 回退帧={stab['fallback_frames']})"
+            )
+            details.append(f"    轨迹日志: {Path(stab['trace_csv']).name}")
         QMessageBox.information(self, "导出完成", "\n".join(details))
 
     def _on_export_error(self, message: str) -> None:
         self.btn_export.setEnabled(True)
+        self.btn_batch.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self._set_status(f"导出失败: {message}")
         QMessageBox.critical(self, "导出出错", message)
 
     def closeEvent(self, event) -> None:
+        self._stop_play()
+        self._scrub_timer.stop()
         if self.export_thread is not None and self.export_thread.is_alive():
             ans = QMessageBox.question(
                 self, "导出进行中", "当前正在执行批量导出，是否取消导出并退出？",
@@ -1533,6 +2703,13 @@ class MainWindow(QMainWindow):
                 return
             self.cancel_event.set()
             self.export_thread.join(timeout=3.0)
+        if self.video_reader is not None:
+            self.video_reader.close()
+            self.video_reader = None
+        if self.calib_video_reader is not None:
+            self.calib_video_reader.close()
+            self.calib_video_reader = None
+        self._save_preferences()
         event.accept()
 
 
