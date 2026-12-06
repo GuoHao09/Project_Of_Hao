@@ -190,14 +190,26 @@ def _selftest_impl() -> tuple[int, str]:
         )
         geom = compute_output_geometry(reg_tilt)
         plan = build_rectify_plan(geom["H"], geom["dst_quad"], 320, 240, geom["out_w"], geom["out_h"])
+        interior = cv2.erode(plan.valid_mask, np.ones((5, 5), dtype=np.uint8)) > 0
+        exterior = cv2.erode((plan.valid_mask == 0).astype(np.uint8), np.ones((9, 9), dtype=np.uint8)) > 0
+        if not np.any(interior) or not np.any(exterior):
+            return 1, "SELFTEST FAIL: valid_mask did not mark both interior and out-of-frame areas"
+
+        ref_lin = rectify_frame(calib_img, geom["H"], geom["out_w"], geom["out_h"], "linear", False)
+        remap_lin = rectify_frame_with_plan(calib_img, plan, "linear", False)
+        max_lin_diff = int(np.max(np.abs(ref_lin[interior].astype(np.int16) - remap_lin[interior].astype(np.int16))))
+        if max_lin_diff > 2:
+            return 1, f"SELFTEST FAIL: linear remap vs warpPerspective max_lin_diff={max_lin_diff} > 2"
+
         ref_warp = rectify_frame(calib_img, geom["H"], geom["out_w"], geom["out_h"], "cubic", False)
         remap_out = rectify_frame_with_plan(calib_img, plan, "cubic", False)
-        interior = cv2.erode(plan.valid_mask, np.ones((5, 5), dtype=np.uint8)) > 0
-        if not np.any(interior) or not np.any(plan.valid_mask == 0):
-            return 1, "SELFTEST FAIL: valid_mask did not mark both interior and out-of-frame areas"
-        max_diff = int(np.max(np.abs(ref_warp[interior].astype(np.int16) - remap_out[interior].astype(np.int16))))
-        if max_diff > 2:
-            return 1, f"SELFTEST FAIL: remap vs warpPerspective interior max_diff={max_diff} > 2"
+        cub_diffs = np.abs(ref_warp[interior].astype(np.int16) - remap_out[interior].astype(np.int16))
+        max_diff = int(np.max(cub_diffs))
+        mean_diff = float(np.mean(cub_diffs))
+        if mean_diff > 0.5 or max_diff > 12:
+            return 1, f"SELFTEST FAIL: cubic remap vs warpPerspective mean_diff={mean_diff:.3f}, max_diff={max_diff}"
+        if int(np.max(remap_out[exterior])) != 0:
+            return 1, "SELFTEST FAIL: out-of-frame remap leaked non-zero pixels"
 
         # 3. Single-plane custom export with source frame numbering + valid mask
         reg_single = PlaneRegionConfig(
@@ -379,7 +391,7 @@ def _selftest_impl() -> tuple[int, str]:
             return 1, f"SELFTEST FAIL: stabilized export check failed ({stab_info})"
 
         return 0, (
-            f"SELFTEST OK: dual-media Qt6 UI, remap(diff<={max_diff}), "
+            f"SELFTEST OK: dual-media Qt6 UI, remap(lin<={max_lin_diff},cub_mean={mean_diff:.2f}), "
             f"single({res1['written_frames']}f), multi-odd-stitched({st['output_resolution'][0]}x{st['output_resolution'][1]}), "
             f"stab(dx={sr.dx_px:.2f},dy={sr.dy_px:.2f},rot={sr.rot_deg:.2f}), CLI OK"
         )

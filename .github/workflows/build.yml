@@ -54,32 +54,8 @@ jobs:
           python -m py_compile app.py main_window.py qt_viewport.py rectifier_core.py stabilizer.py batch_dialog.py dependency_check.py
           python app.py --selftest
 
-      - name: Build executable (PyInstaller + PySide6)
-        run: >
-          pyinstaller --noconfirm --clean --onefile --windowed
-          --name ChuteRectifier
-          --collect-binaries imageio_ffmpeg
-          --collect-data imageio_ffmpeg
-          --hidden-import dependency_check
-          --hidden-import rectifier_core
-          --hidden-import stabilizer
-          --hidden-import main_window
-          --hidden-import qt_viewport
-          --hidden-import batch_dialog
-          --exclude-module tkinter
-          --exclude-module PIL
-          --exclude-module PySide6.QtWebEngineCore
-          --exclude-module PySide6.QtWebEngineWidgets
-          --exclude-module PySide6.QtQuick
-          --exclude-module PySide6.QtQml
-          --exclude-module PySide6.Qt3DCore
-          --exclude-module PySide6.Qt3DRender
-          --exclude-module PySide6.QtMultimedia
-          --exclude-module PySide6.QtPdf
-          --exclude-module PySide6.QtDesigner
-          --exclude-module PySide6.QtSql
-          --exclude-module PySide6.QtTest
-          app.py
+      - name: Build executable (PyInstaller + PySide6 slim spec)
+        run: pyinstaller --noconfirm --clean ChuteRectifier.spec
 
       - name: Smoke-test packaged executable
         shell: bash
@@ -113,6 +89,8 @@ jobs:
             chmod +x ${{ matrix.exe }}
             zip -r ../ChuteRectifier-${{ matrix.os_name }}.zip . > /dev/null
           fi
+          cd ..
+          ls -lh dist/${{ matrix.exe }} ChuteRectifier-${{ matrix.os_name }}.zip
 
       - uses: actions/upload-artifact@v4
         with:
