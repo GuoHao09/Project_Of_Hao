@@ -9,6 +9,18 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+def _configure_safe_stdio() -> None:
+    """Ensure stdout/stderr never crash with UnicodeEncodeError on non-UTF-8 streams (e.g. Windows cp1252)."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="backslashreplace")
+            except Exception:
+                pass
+
+
+_configure_safe_stdio()
+
 # Ensure sibling modules resolve regardless of cwd, then verify/install dependencies BEFORE importing PySide6/cv2/numpy.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dependency_check import ensure_dependencies  # noqa: E402
@@ -18,6 +30,7 @@ ensure_dependencies()
 
 def _run_cli(cli_args: list[str]) -> int:
     """Headless batch rectification mode without initializing Qt."""
+    _configure_safe_stdio()
     parser = argparse.ArgumentParser(prog="ChuteRectifier", description="斜槽视频透视畸变矫正批处理模式")
     parser.add_argument("--config", required=True, help="标定配置 JSON 文件路径")
     parser.add_argument("--input", required=True, nargs="+", help="一个或多个待矫正视频路径")
@@ -66,14 +79,18 @@ def _run_cli(cli_args: list[str]) -> int:
 
 def _selftest() -> int:
     """End-to-end smoke test (used by CI on source & packaged exe): verifies Qt6 UI rendering + FFmpeg export."""
+    _configure_safe_stdio()
     try:
         code, msg = _selftest_impl()
     except Exception as exc:  # never raise: a windowed exe would otherwise block on an unhandled-exception dialog
         code, msg = 1, f"SELFTEST FAIL: {type(exc).__name__}: {exc}"
-    print(msg)
     log = os.environ.get("RECTIFIER_SELFTEST_LOG")
     if log:
         Path(log).write_text(msg + "\n", encoding="utf-8")
+    try:
+        print(msg)
+    except Exception:
+        pass
     return code
 
 
