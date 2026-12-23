@@ -78,6 +78,19 @@ STITCH_ALIGNMENTS = {
     "end": "底对齐 / 右对齐",
 }
 
+BG_SUB_MODES = {
+    "single_frame": "选定静止帧 (单帧)",
+    "median_first_n": "视频前 N 帧中值 (第 0 帧起)",
+    "median_start_n": "导出段前 N 帧中值 (起始帧起)",
+}
+
+BG_SUB_METHODS = {
+    "absdiff": "绝对差 |I - B| (亮/暗目标通用，推荐)",
+    "bright": "亮目标扣除 max(I - B, 0) (暗底亮颗粒)",
+    "dark": "暗目标扣除 max(B - I, 0) (亮底暗颗粒)",
+    "signed": "有符号差 I - B + 128 (保留明暗极性)",
+}
+
 REGION_PALETTE = [
     "#00ff88",  # Region 1: emerald green
     "#ff9800",  # Region 2: orange
@@ -272,6 +285,16 @@ class MultiPlaneConfig:
     stabilize_roi_mode: str = "auto_outside"  # "auto_outside" | "custom_rois"
     stabilize_rois: list[list[float]] = field(default_factory=list)
     stabilize_max_shift_px: float = 120.0
+
+    # Export preprocessing / enhancement options (applied after rectification: BG sub -> CLAHE)
+    bg_sub_enabled: bool = False
+    bg_sub_mode: str = "median_first_n"  # "single_frame" | "median_first_n" | "median_start_n"
+    bg_sub_frame: int = 0
+    bg_sub_median_n: int = 30
+    bg_sub_method: str = "absdiff"  # "absdiff" | "bright" | "dark" | "signed"
+    clahe_enabled: bool = False
+    clahe_clip_limit: float = 2.0
+    clahe_tile_grid: int = 8
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -960,7 +983,7 @@ def rectify_frame_with_plan(
 ) -> np.ndarray:
     """Apply perspective rectification using a precomputed RectifyPlan."""
     _, interp_flag = INTERPOLATION_MODES.get(interpolation, INTERPOLATION_MODES["cubic"])
-    src = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY) if grayscale else frame_bgr
+    src = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY) if (grayscale and frame_bgr.ndim == 3) else frame_bgr
     if plan.map1 is not None and plan.map2 is not None:
         return cv2.remap(
             src,
@@ -990,7 +1013,7 @@ def rectify_frame(
 ) -> np.ndarray:
     """Apply perspective rectification to a single BGR frame."""
     _, interp_flag = INTERPOLATION_MODES.get(interpolation, INTERPOLATION_MODES["cubic"])
-    src = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY) if grayscale else frame_bgr
+    src = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY) if (grayscale and frame_bgr.ndim == 3) else frame_bgr
     return cv2.warpPerspective(
         src,
         H,
@@ -999,6 +1022,220 @@ def rectify_frame(
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=0,
     )
+
+
+@dataclass
+class StaticBackgroundModel:
+    """Source-resolution static background frame aligned to the stabilization reference frame."""
+
+    frame: np.ndarray
+    M_to_ref: Optional[np.ndarray]
+    mode: str
+    grayscale: bool
+    frame_indices: list[int]
+
+
+def _compute_median_inplace_uint8(stack: np.ndarray) -> np.ndarray:
+    """Compute exact uint8 pixel-wise median along axis=0 using in-place partition (no float64 blowup)."""
+    n = int(stack.shape[0])
+    if n <= 0:
+        raise ValueError("中值计算需要至少 1 帧。")
+    if n == 1:
+        return stack[0].copy()
+    mid = n // 2
+    if n % 2 == 1:
+        stack.partition(mid, axis=0)
+        return stack[mid].copy()
+    stack.partition((mid - 1, mid), axis=0)
+    return ((stack[mid - 1].astype(np.uint16) + stack[mid].astype(np.uint16) + 1) >> 1).astype(np.uint8)
+
+
+def build_static_background(
+    video_path: str,
+    config: MultiPlaneConfig,
+    info: Optional[VideoInfo] = None,
+    start_f: Optional[int] = None,
+    stabilizer=None,
+    stab_ref_idx: Optional[int] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> tuple[Optional[StaticBackgroundModel], list[str]]:
+    """Build source-resolution static background from a single frame or median of first N frames."""
+    if info is None:
+        info = probe_video(video_path)
+    resolved_start = max(0, min(int(config.start_frame if start_f is None else start_f), info.frame_count - 1))
+    mode = config.bg_sub_mode if config.bg_sub_mode in BG_SUB_MODES else "median_first_n"
+    warnings: list[str] = []
+
+    if mode == "single_frame":
+        idx = max(0, min(int(config.bg_sub_frame), info.frame_count - 1))
+        if idx != int(config.bg_sub_frame):
+            warnings.append(f"静态背景指定帧号越界，已自动钳位至第 {idx} 帧。")
+        if cancel_event is not None and cancel_event.is_set():
+            return None, warnings
+        raw_bgr = read_video_frame(video_path, idx)
+        m_to_ref: Optional[np.ndarray] = None
+        if stabilizer is not None:
+            if stab_ref_idx is None or idx != stab_ref_idx:
+                sr = stabilizer.estimate(raw_bgr, use_temporal_hint=False)
+                m_to_ref = sr.M
+                if sr.fallback:
+                    warnings.append("静态背景静止帧的稳像特征不足，已回退对齐。")
+                stabilizer.reset_temporal_hint()
+        frame = cv2.cvtColor(raw_bgr, cv2.COLOR_BGR2GRAY) if config.grayscale else raw_bgr
+        return (
+            StaticBackgroundModel(
+                frame=frame,
+                M_to_ref=m_to_ref,
+                mode=mode,
+                grayscale=config.grayscale,
+                frame_indices=[idx],
+            ),
+            warnings,
+        )
+
+    n_req = max(1, int(config.bg_sub_median_n))
+    base_idx = 0 if mode == "median_first_n" else resolved_start
+    end_bg = min(info.frame_count - 1, base_idx + n_req - 1)
+    avail = end_bg - base_idx + 1
+    if avail < n_req:
+        warnings.append(f"视频可用帧不足 {n_req} 帧，中值背景实际使用 {avail} 帧 ({base_idx}..{end_bg})。")
+
+    ch = 1 if config.grayscale else 3
+    frame_bytes = max(1, int(info.width) * int(info.height) * ch)
+    max_n = max(3, int((1024 ** 3) // frame_bytes))
+    if avail > max_n:
+        sample_indices = sorted({int(round(x)) for x in np.linspace(base_idx, end_bg, max_n)})
+        warnings.append(
+            f"中值帧数 ({avail}) 超过 1 GB 内存上限，已均匀抽样 {len(sample_indices)} 帧计算静态背景。"
+        )
+    else:
+        sample_indices = list(range(base_idx, end_bg + 1))
+
+    stack_shape = (
+        (len(sample_indices), info.height, info.width)
+        if config.grayscale
+        else (len(sample_indices), info.height, info.width, 3)
+    )
+    stack = np.empty(stack_shape, dtype=np.uint8)
+    used_indices: list[int] = []
+    stab_fallbacks = 0
+
+    if stabilizer is not None:
+        stabilizer.reset_temporal_hint()
+
+    with VideoReader(video_path) as reader:
+        for k, f_idx in enumerate(sample_indices):
+            if cancel_event is not None and cancel_event.is_set():
+                if stabilizer is not None:
+                    stabilizer.reset_temporal_hint()
+                return None, warnings
+            raw_bgr = reader.read(f_idx)
+            if stabilizer is not None and (stab_ref_idx is None or f_idx != stab_ref_idx):
+                sr = stabilizer.estimate(raw_bgr, use_temporal_hint=True)
+                if sr.fallback:
+                    stab_fallbacks += 1
+                work_bgr = cv2.warpPerspective(
+                    raw_bgr,
+                    sr.M,
+                    (info.width, info.height),
+                    flags=cv2.INTER_CUBIC,
+                    borderMode=cv2.BORDER_REPLICATE,
+                )
+            else:
+                work_bgr = raw_bgr
+            if config.grayscale:
+                stack[len(used_indices)] = cv2.cvtColor(work_bgr, cv2.COLOR_BGR2GRAY)
+            else:
+                stack[len(used_indices)] = work_bgr
+            used_indices.append(f_idx)
+
+    if stabilizer is not None:
+        stabilizer.reset_temporal_hint()
+    if stab_fallbacks > 0:
+        warnings.append(f"计算中值背景时有 {stab_fallbacks} 帧稳像回退。")
+    if not used_indices:
+        raise RuntimeError("无法读取用于静态背景中值计算的帧。")
+
+    bg_img = _compute_median_inplace_uint8(stack[: len(used_indices)])
+    return (
+        StaticBackgroundModel(
+            frame=bg_img,
+            M_to_ref=None,
+            mode=mode,
+            grayscale=config.grayscale,
+            frame_indices=used_indices,
+        ),
+        warnings,
+    )
+
+
+def subtract_static_background(img: np.ndarray, bg: np.ndarray, method: str = "absdiff") -> np.ndarray:
+    """Subtract pre-rectified static background image from rectified frame."""
+    if img.shape[:2] != bg.shape[:2]:
+        raise ValueError(f"背景尺寸 ({bg.shape[1]}×{bg.shape[0]}) 与目标帧 ({img.shape[1]}×{img.shape[0]}) 不一致。")
+    bg_use = bg
+    if img.ndim == 2 and bg_use.ndim == 3:
+        bg_use = cv2.cvtColor(bg_use, cv2.COLOR_BGR2GRAY)
+    elif img.ndim == 3 and bg_use.ndim == 2:
+        bg_use = cv2.cvtColor(bg_use, cv2.COLOR_GRAY2BGR)
+
+    if method == "bright":
+        return cv2.subtract(img, bg_use)
+    if method == "dark":
+        return cv2.subtract(bg_use, img)
+    if method == "signed":
+        return cv2.addWeighted(img, 1.0, bg_use, -1.0, 128.0)
+    return cv2.absdiff(img, bg_use)
+
+
+def create_clahe(clip_limit: float = 2.0, tile_grid: int = 8):
+    """Create a clamped OpenCV CLAHE instance."""
+    clip = max(0.1, min(float(clip_limit), 100.0))
+    grid = max(2, min(int(tile_grid), 64))
+    return cv2.createCLAHE(clipLimit=clip, tileGridSize=(grid, grid))
+
+
+def apply_clahe(
+    img: np.ndarray,
+    clip_limit: float = 2.0,
+    tile_grid: int = 8,
+    clahe_obj=None,
+) -> np.ndarray:
+    """Apply CLAHE local contrast enhancement (directly on gray, or on Lab L-channel for BGR)."""
+    clahe = clahe_obj if clahe_obj is not None else create_clahe(clip_limit, tile_grid)
+    if img.ndim == 2:
+        return clahe.apply(img)
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    l_eq = clahe.apply(l_ch)
+    return cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+
+def postprocess_rectified_frame(
+    rect: np.ndarray,
+    config: MultiPlaneConfig,
+    bg_rect: Optional[np.ndarray] = None,
+    clahe_obj=None,
+    valid_mask: Optional[np.ndarray] = None,
+    has_invalid_pixels: Optional[bool] = None,
+) -> np.ndarray:
+    """Apply static background subtraction followed by CLAHE, preserving pure-black out-of-frame borders."""
+    out = rect
+    did_modify = False
+    if config.bg_sub_enabled and bg_rect is not None:
+        out = subtract_static_background(out, bg_rect, config.bg_sub_method)
+        did_modify = True
+    if config.clahe_enabled:
+        out = apply_clahe(out, config.clahe_clip_limit, config.clahe_tile_grid, clahe_obj=clahe_obj)
+        did_modify = True
+    if did_modify and valid_mask is not None:
+        if has_invalid_pixels is None:
+            has_invalid_pixels = bool(np.any(valid_mask == 0))
+        if has_invalid_pixels:
+            if out is rect:
+                out = out.copy()
+            out[valid_mask == 0] = 0
+    return out
 
 
 def compose_stitched_frame(
@@ -1429,17 +1666,140 @@ def export_multi_plane(
         )
         stab_warnings.extend(stabilizer.warnings)
 
+    t0 = time.perf_counter()
+    written = 0
+    cancelled = False
+
+    bg_model: Optional[StaticBackgroundModel] = None
+    bg_warnings: list[str] = []
+    sep_bg_rects: list[np.ndarray] = []
+    stitch_bg_rects: list[np.ndarray] = []
+    if config.bg_sub_enabled:
+        bg_model, bg_warnings = build_static_background(
+            video_path=video_path,
+            config=config,
+            info=info,
+            start_f=start_f,
+            stabilizer=stabilizer,
+            stab_ref_idx=stab_ref_idx,
+            cancel_event=cancel_event,
+        )
+        if bg_model is None:
+            cancelled = True
+        else:
+            if do_separate:
+                for g, plan in zip(sep_geoms, sep_plans):
+                    if bg_model.M_to_ref is not None:
+                        bg_r = rectify_frame(
+                            bg_model.frame,
+                            H=g["H"].astype(np.float64) @ bg_model.M_to_ref,
+                            out_w=g["out_w"],
+                            out_h=g["out_h"],
+                            interpolation=config.interpolation,
+                            grayscale=config.grayscale,
+                        )
+                    else:
+                        bg_r = rectify_frame_with_plan(
+                            bg_model.frame,
+                            plan=plan,
+                            interpolation=config.interpolation,
+                            grayscale=config.grayscale,
+                        )
+                    sep_bg_rects.append(bg_r)
+            if do_stitched and stitch_layout is not None:
+                for pl, s_plan in zip(stitch_layout["placements"], stitch_plans):
+                    g = pl["geom"]
+                    if bg_model.M_to_ref is not None:
+                        bg_r = rectify_frame(
+                            bg_model.frame,
+                            H=g["H"].astype(np.float64) @ bg_model.M_to_ref,
+                            out_w=g["out_w"],
+                            out_h=g["out_h"],
+                            interpolation=config.interpolation,
+                            grayscale=config.grayscale,
+                        )
+                    else:
+                        bg_r = rectify_frame_with_plan(
+                            bg_model.frame,
+                            plan=s_plan,
+                            interpolation=config.interpolation,
+                            grayscale=config.grayscale,
+                        )
+                    stitch_bg_rects.append(bg_r)
+
+    clahe_obj = create_clahe(config.clahe_clip_limit, config.clahe_tile_grid) if config.clahe_enabled else None
+    need_post = bool(config.bg_sub_enabled or config.clahe_enabled)
+    sep_has_invalid = [bool(np.any(p.valid_mask == 0)) for p in sep_plans]
+    stitch_has_invalid = [bool(np.any(p.valid_mask == 0)) for p in stitch_plans]
+    src_valid_255 = (
+        np.full((info.height, info.width), 255, dtype=np.uint8)
+        if (need_post and stabilizer is not None)
+        else None
+    )
+
+    def _apply_post(
+        rect_img: np.ndarray,
+        bg_rect_img: Optional[np.ndarray],
+        h_mat: np.ndarray,
+        out_w: int,
+        out_h: int,
+        static_vm: np.ndarray,
+        static_has_inv: bool,
+        is_stabilized: bool,
+    ) -> np.ndarray:
+        if not need_post:
+            return rect_img
+        if is_stabilized and src_valid_255 is not None:
+            vm = cv2.warpPerspective(
+                src_valid_255,
+                h_mat,
+                (out_w, out_h),
+                flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            )
+            has_inv = None
+        else:
+            vm = static_vm
+            has_inv = static_has_inv
+        return postprocess_rectified_frame(
+            rect_img,
+            config,
+            bg_rect=bg_rect_img,
+            clahe_obj=clahe_obj,
+            valid_mask=vm,
+            has_invalid_pixels=has_inv,
+        )
+
     sep_writers: list[_OutputStreamWriter] = []
     stitch_writer: Optional[_OutputStreamWriter] = None
 
-    try:
-        if do_separate:
-            for g, prefix in zip(sep_geoms, sep_prefixes):
-                writer = _OutputStreamWriter(
+    if not cancelled:
+        try:
+            if do_separate:
+                for g, prefix in zip(sep_geoms, sep_prefixes):
+                    writer = _OutputStreamWriter(
+                        out_root=out_root,
+                        prefix=prefix,
+                        out_w=g["out_w"],
+                        out_h=g["out_h"],
+                        out_fps=out_fps,
+                        grayscale=config.grayscale,
+                        export_images=config.export_images,
+                        image_format=config.image_format,
+                        png_compression=config.png_compression,
+                        export_video=config.export_video,
+                        video_codec=config.video_codec,
+                        ffmpeg_exe=ffmpeg_exe,
+                    )
+                    sep_writers.append(writer)
+
+            if do_stitched and stitch_layout is not None:
+                stitch_writer = _OutputStreamWriter(
                     out_root=out_root,
-                    prefix=prefix,
-                    out_w=g["out_w"],
-                    out_h=g["out_h"],
+                    prefix=f"{stem}_stitched",
+                    out_w=stitch_layout["out_w"],
+                    out_h=stitch_layout["out_h"],
                     out_fps=out_fps,
                     grayscale=config.grayscale,
                     export_images=config.export_images,
@@ -1449,171 +1809,175 @@ def export_multi_plane(
                     video_codec=config.video_codec,
                     ffmpeg_exe=ffmpeg_exe,
                 )
-                sep_writers.append(writer)
+        except Exception:
+            for w in sep_writers:
+                try:
+                    w.close(cancelled=True)
+                except Exception:
+                    pass
+            if stitch_writer is not None:
+                try:
+                    stitch_writer.close(cancelled=True)
+                except Exception:
+                    pass
+            raise
 
-        if do_stitched and stitch_layout is not None:
-            stitch_writer = _OutputStreamWriter(
-                out_root=out_root,
-                prefix=f"{stem}_stitched",
-                out_w=stitch_layout["out_w"],
-                out_h=stitch_layout["out_h"],
-                out_fps=out_fps,
-                grayscale=config.grayscale,
-                export_images=config.export_images,
-                image_format=config.image_format,
-                png_compression=config.png_compression,
-                export_video=config.export_video,
-                video_codec=config.video_codec,
-                ffmpeg_exe=ffmpeg_exe,
-            )
-    except Exception:
-        for w in sep_writers:
-            try:
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            for w in sep_writers:
                 w.close(cancelled=True)
-            except Exception:
-                pass
-        if stitch_writer is not None:
-            try:
+            if stitch_writer is not None:
                 stitch_writer.close(cancelled=True)
-            except Exception:
-                pass
-        raise
+            raise RuntimeError(f"无法打开视频文件: {video_path}")
 
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        for w in sep_writers:
-            w.close(cancelled=True)
-        if stitch_writer is not None:
-            stitch_writer.close(cancelled=True)
-        raise RuntimeError(f"无法打开视频文件: {video_path}")
+        try:
+            if start_f > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
 
-    written = 0
-    cancelled = False
-    t0 = time.perf_counter()
+            current_f = start_f
+            while current_f <= end_f:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
 
-    try:
-        if start_f > 0:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
 
-        current_f = start_f
-        while current_f <= end_f:
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-                break
+                if (current_f - start_f) % step == 0:
+                    written += 1
+                    out_frame_num = current_f if config.frame_numbering == "source" else written
 
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                break
-
-            if (current_f - start_f) % step == 0:
-                written += 1
-                out_frame_num = current_f if config.frame_numbering == "source" else written
-
-                stab_res = None
-                if stabilizer is not None:
-                    if stab_ref_idx is not None and current_f == stab_ref_idx:
-                        stab_res = make_identity_result()
-                    else:
-                        stab_res = stabilizer.estimate(frame, use_temporal_hint=True)
-                    stab_trace_rows.append(
-                        (
-                            current_f,
-                            round(stab_res.dx_px, 4),
-                            round(stab_res.dy_px, 4),
-                            round(stab_res.rot_deg, 5),
-                            round(stab_res.scale, 6),
-                            stab_res.inliers,
-                            round(stab_res.reproj_rmse_px, 4),
-                            stab_res.method,
-                            int(stab_res.fallback),
+                    stab_res = None
+                    if stabilizer is not None:
+                        if stab_ref_idx is not None and current_f == stab_ref_idx:
+                            stab_res = make_identity_result()
+                        else:
+                            stab_res = stabilizer.estimate(frame, use_temporal_hint=True)
+                        stab_trace_rows.append(
+                            (
+                                current_f,
+                                round(stab_res.dx_px, 4),
+                                round(stab_res.dy_px, 4),
+                                round(stab_res.rot_deg, 5),
+                                round(stab_res.scale, 6),
+                                stab_res.inliers,
+                                round(stab_res.reproj_rmse_px, 4),
+                                stab_res.method,
+                                int(stab_res.fallback),
+                            )
                         )
-                    )
 
-                # Rectify & write separate regions
-                sep_frames: list[np.ndarray] = []
-                if do_separate:
-                    for g, plan, writer in zip(sep_geoms, sep_plans, sep_writers):
-                        if stab_res is not None:
-                            h_t = g["H"].astype(np.float64) @ stab_res.M
-                            rect = rectify_frame(
-                                frame,
-                                H=h_t,
-                                out_w=g["out_w"],
-                                out_h=g["out_h"],
-                                interpolation=config.interpolation,
-                                grayscale=config.grayscale,
+                    # Rectify & write separate regions
+                    sep_frames: list[np.ndarray] = []
+                    if do_separate:
+                        for idx, (g, plan, writer) in enumerate(zip(sep_geoms, sep_plans, sep_writers)):
+                            if stab_res is not None:
+                                h_t = g["H"].astype(np.float64) @ stab_res.M
+                                rect = rectify_frame(
+                                    frame,
+                                    H=h_t,
+                                    out_w=g["out_w"],
+                                    out_h=g["out_h"],
+                                    interpolation=config.interpolation,
+                                    grayscale=config.grayscale,
+                                )
+                            else:
+                                h_t = g["H"]
+                                rect = rectify_frame_with_plan(
+                                    frame,
+                                    plan=plan,
+                                    interpolation=config.interpolation,
+                                    grayscale=config.grayscale,
+                                )
+                            bg_r = sep_bg_rects[idx] if idx < len(sep_bg_rects) else None
+                            rect = _apply_post(
+                                rect,
+                                bg_r,
+                                h_t,
+                                g["out_w"],
+                                g["out_h"],
+                                plan.valid_mask,
+                                sep_has_invalid[idx],
+                                stab_res is not None,
                             )
-                        else:
-                            rect = rectify_frame_with_plan(
-                                frame,
-                                plan=plan,
-                                interpolation=config.interpolation,
-                                grayscale=config.grayscale,
-                            )
-                        writer.write_frame(out_frame_num, rect)
-                        sep_frames.append(rect)
+                            writer.write_frame(out_frame_num, rect)
+                            sep_frames.append(rect)
 
-                # Rectify & write stitched canvas
-                if do_stitched and stitch_layout is not None and stitch_writer is not None:
-                    stitch_parts = []
-                    for idx, (pl, s_plan) in enumerate(zip(stitch_layout["placements"], stitch_plans)):
-                        g = pl["geom"]
-                        # Reuse rectified frame if separate export covers >= stitched size (handles even-padding!)
-                        if (
-                            do_separate
-                            and idx < len(sep_frames)
-                            and sep_frames[idx].shape[1] >= g["out_w"]
-                            and sep_frames[idx].shape[0] >= g["out_h"]
-                        ):
-                            part = sep_frames[idx][: g["out_h"], : g["out_w"]]
-                        elif stab_res is not None:
-                            h_t = g["H"].astype(np.float64) @ stab_res.M
-                            part = rectify_frame(
-                                frame,
-                                H=h_t,
-                                out_w=g["out_w"],
-                                out_h=g["out_h"],
-                                interpolation=config.interpolation,
-                                grayscale=config.grayscale,
-                            )
-                        else:
-                            part = rectify_frame_with_plan(
-                                frame,
-                                plan=s_plan,
-                                interpolation=config.interpolation,
-                                grayscale=config.grayscale,
-                            )
-                        stitch_parts.append(part)
-                    stitched_img = compose_stitched_frame(
-                        stitch_parts, stitch_layout, grayscale=config.grayscale
-                    )
-                    stitch_writer.write_frame(out_frame_num, stitched_img)
+                    # Rectify & write stitched canvas
+                    if do_stitched and stitch_layout is not None and stitch_writer is not None:
+                        stitch_parts = []
+                        for idx, (pl, s_plan) in enumerate(zip(stitch_layout["placements"], stitch_plans)):
+                            g = pl["geom"]
+                            # Reuse rectified frame if separate export covers >= stitched size (handles even-padding!)
+                            if (
+                                do_separate
+                                and idx < len(sep_frames)
+                                and sep_frames[idx].shape[1] >= g["out_w"]
+                                and sep_frames[idx].shape[0] >= g["out_h"]
+                            ):
+                                part = sep_frames[idx][: g["out_h"], : g["out_w"]]
+                            else:
+                                if stab_res is not None:
+                                    h_t = g["H"].astype(np.float64) @ stab_res.M
+                                    part = rectify_frame(
+                                        frame,
+                                        H=h_t,
+                                        out_w=g["out_w"],
+                                        out_h=g["out_h"],
+                                        interpolation=config.interpolation,
+                                        grayscale=config.grayscale,
+                                    )
+                                else:
+                                    h_t = g["H"]
+                                    part = rectify_frame_with_plan(
+                                        frame,
+                                        plan=s_plan,
+                                        interpolation=config.interpolation,
+                                        grayscale=config.grayscale,
+                                    )
+                                bg_r = stitch_bg_rects[idx] if idx < len(stitch_bg_rects) else None
+                                part = _apply_post(
+                                    part,
+                                    bg_r,
+                                    h_t,
+                                    g["out_w"],
+                                    g["out_h"],
+                                    s_plan.valid_mask,
+                                    stitch_has_invalid[idx],
+                                    stab_res is not None,
+                                )
+                            stitch_parts.append(part)
+                        stitched_img = compose_stitched_frame(
+                            stitch_parts, stitch_layout, grayscale=config.grayscale
+                        )
+                        stitch_writer.write_frame(out_frame_num, stitched_img)
 
-                if progress_callback is not None:
-                    elapsed = max(1e-6, time.perf_counter() - t0)
-                    proc_fps = written / elapsed
-                    remaining = max(0, total_target_frames - written)
-                    eta = remaining / proc_fps if proc_fps > 0 else 0.0
-                    progress_callback(written, total_target_frames, proc_fps, eta)
+                    if progress_callback is not None:
+                        elapsed = max(1e-6, time.perf_counter() - t0)
+                        proc_fps = written / elapsed
+                        remaining = max(0, total_target_frames - written)
+                        eta = remaining / proc_fps if proc_fps > 0 else 0.0
+                        progress_callback(written, total_target_frames, proc_fps, eta)
 
-            current_f += 1
-    finally:
-        cap.release()
-        first_err = None
-        for w in sep_writers:
-            try:
-                w.close(cancelled=cancelled)
-            except Exception as exc:
-                if first_err is None:
-                    first_err = exc
-        if stitch_writer is not None:
-            try:
-                stitch_writer.close(cancelled=cancelled)
-            except Exception as exc:
-                if first_err is None:
-                    first_err = exc
-        if first_err is not None:
-            raise first_err
+                current_f += 1
+        finally:
+            cap.release()
+            first_err = None
+            for w in sep_writers:
+                try:
+                    w.close(cancelled=cancelled)
+                except Exception as exc:
+                    if first_err is None:
+                        first_err = exc
+            if stitch_writer is not None:
+                try:
+                    stitch_writer.close(cancelled=cancelled)
+                except Exception as exc:
+                    if first_err is None:
+                        first_err = exc
+            if first_err is not None:
+                raise first_err
 
     # Save PIVlab calibration metadata + optional valid-pixel / stitched masks
     dt_ms = 1000.0 / out_fps if out_fps > 0 else 0.0
@@ -1703,6 +2067,33 @@ def export_multi_plane(
             "warnings": stab_warnings,
         }
 
+    preprocess_summary = None
+    if need_post:
+        preprocess_summary = {
+            "static_background_subtraction": {
+                "enabled": bool(config.bg_sub_enabled),
+                "mode": config.bg_sub_mode,
+                "method": config.bg_sub_method,
+                "requested_frame": int(config.bg_sub_frame),
+                "requested_median_n": int(config.bg_sub_median_n),
+                "used_frames_count": len(bg_model.frame_indices) if bg_model is not None else 0,
+                "used_frame_range": (
+                    [bg_model.frame_indices[0], bg_model.frame_indices[-1]]
+                    if (bg_model is not None and bg_model.frame_indices)
+                    else None
+                ),
+                "warnings": bg_warnings,
+            },
+            "clahe": {
+                "enabled": bool(config.clahe_enabled),
+                "clip_limit": round(max(0.1, min(float(config.clahe_clip_limit), 100.0)), 3),
+                "tile_grid_size": [
+                    max(2, min(int(config.clahe_tile_grid), 64)),
+                    max(2, min(int(config.clahe_tile_grid), 64)),
+                ],
+            },
+        }
+
     meta_path = out_root / f"{stem}_pivlab_calibration.json"
     calib_ref_info = None
     if config.calibration_reference_path:
@@ -1722,6 +2113,7 @@ def export_multi_plane(
         "grayscale": config.grayscale,
         "interpolation": config.interpolation,
         "stabilization": stab_summary,
+        "preprocessing": preprocess_summary,
         "pivlab_hints": {
             "time_step_dt_ms": round(dt_ms, 6),
             "note": (
@@ -1746,6 +2138,7 @@ def export_multi_plane(
         "regions": region_results,
         "stitched": stitched_result,
         "stabilization": stab_summary,
+        "preprocessing": preprocess_summary,
         # Backward-compat convenience fields
         "image_dir": first_reg["image_sequence_dir"] if first_reg else (stitched_result["image_sequence_dir"] if stitched_result else None),
         "video_path": first_reg["video_file"] if first_reg else (stitched_result["video_file"] if stitched_result else None),

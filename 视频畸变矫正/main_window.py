@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -54,6 +55,8 @@ from stabilizer import (
     make_identity_result,
 )
 from rectifier_core import (
+    BG_SUB_METHODS,
+    BG_SUB_MODES,
     FRAME_NUMBERING_MODES,
     IMAGE_FILE_EXTS,
     IMAGE_FORMATS,
@@ -65,13 +68,16 @@ from rectifier_core import (
     VIDEO_FILE_EXTS,
     MultiPlaneConfig,
     PlaneRegionConfig,
+    StaticBackgroundModel,
     VideoInfo,
     VideoReader,
+    build_static_background,
     check_free_disk_gb,
     compose_stitched_frame,
     compute_cover_rect_uv,
     compute_output_geometry,
     compute_stitched_layout,
+    create_clahe,
     estimate_export_sizes_gb,
     estimate_frame_shift_px,
     estimate_native_density,
@@ -80,6 +86,7 @@ from rectifier_core import (
     find_existing_frame_files,
     make_red_cyan_overlay,
     order_points_clockwise,
+    postprocess_rectified_frame,
     read_image_unicode_safe,
     rectify_frame,
     resolve_export_rect_uv,
@@ -167,6 +174,8 @@ class MainWindow(QMainWindow):
         self._preview_stabilizer: Optional[FrameStabilizer] = None
         self._preview_stab_key: Optional[tuple] = None
         self._stab_ref_cache: dict[tuple, np.ndarray] = {}
+        self._preview_bg_model: Optional[StaticBackgroundModel] = None
+        self._preview_bg_key: Optional[tuple] = None
 
         self._undo_stack: list[tuple] = []
         self._redo_stack: list[tuple] = []
@@ -176,6 +185,11 @@ class MainWindow(QMainWindow):
         self._scrub_timer.setSingleShot(True)
         self._scrub_timer.setInterval(35)
         self._scrub_timer.timeout.connect(self._flush_scrub_frame)
+
+        self._preprocess_preview_timer = QTimer(self)
+        self._preprocess_preview_timer.setSingleShot(True)
+        self._preprocess_preview_timer.setInterval(150)
+        self._preprocess_preview_timer.timeout.connect(self._refresh_active_preview_if_visible)
 
         self._play_timer = QTimer(self)
         self._play_timer.timeout.connect(self._on_play_tick)
@@ -404,6 +418,7 @@ class MainWindow(QMainWindow):
         self._build_export_region_section(rl)
         self._build_stabilize_section(rl)
         self._build_range_section(rl)
+        self._build_preprocess_section(rl)
         self._build_export_settings_section(rl)
         self._build_run_section(rl)
         rl.addStretch(1)
@@ -792,15 +807,118 @@ class MainWindow(QMainWindow):
         lay.addLayout(nr)
 
         self.chk_gray = QCheckBox("转为 8 位灰度输出 (PIVlab 推荐：零精度损失，体积减至 1/3)")
+        self.chk_gray.toggled.connect(self._schedule_preprocess_preview)
         lay.addWidget(self.chk_gray)
         self.chk_valid_mask = QCheckBox("自动导出有效像素 Mask (PIVlab 屏蔽黑边)")
         self.chk_valid_mask.setChecked(True)
         lay.addWidget(self.chk_valid_mask)
         self._watch(self.ed_start, self.ed_end, self.ed_step, self.cb_frame_num, self.chk_gray, self.chk_valid_mask)
 
-    # ---- 8. export settings ----
+    # ---- 8. preprocessing (static background subtraction & CLAHE) ----
+    def _build_preprocess_section(self, rl: QVBoxLayout) -> None:
+        lay = self._group("8. 导出预处理：静态背景扣除与 CLAHE 增强 (可选)", rl)
+
+        self.chk_bg_sub = QCheckBox("启用静态背景扣除 (去除静止斜槽底板/反光)")
+        self.chk_bg_sub.toggled.connect(self._on_bg_sub_toggled)
+        lay.addWidget(self.chk_bg_sub)
+
+        self.frm_bg_opts = QWidget()
+        bv = QVBoxLayout(self.frm_bg_opts)
+        bv.setContentsMargins(14, 2, 0, 0)
+        bv.setSpacing(5)
+        bv.addWidget(self._hint("对拉直画面做静态背景扣除，可消除静止底板/固定反光造成的 PIV 零位移锁死。"))
+
+        r_mode = QHBoxLayout()
+        r_mode.addWidget(QLabel("背景来源:"))
+        self.cb_bg_mode = self._combo([(v, k) for k, v in BG_SUB_MODES.items()])
+        idx_med = self.cb_bg_mode.findData("median_first_n")
+        if idx_med >= 0:
+            self.cb_bg_mode.setCurrentIndex(idx_med)
+        self.cb_bg_mode.currentIndexChanged.connect(self._on_bg_mode_changed)
+        r_mode.addWidget(self.cb_bg_mode, 1)
+        bv.addLayout(r_mode)
+
+        self.frm_bg_single = QWidget()
+        r_single = QHBoxLayout(self.frm_bg_single)
+        r_single.setContentsMargins(0, 0, 0, 0)
+        r_single.addWidget(QLabel("静止帧号:"))
+        self.spn_bg_frame = QSpinBox()
+        self.spn_bg_frame.setRange(0, 0)
+        self.spn_bg_frame.setFixedWidth(84)
+        self.spn_bg_frame.valueChanged.connect(self._schedule_preprocess_preview)
+        self.btn_set_bg_frame = QPushButton("设为当前帧")
+        self.btn_set_bg_frame.clicked.connect(self._set_current_as_bg_frame)
+        r_single.addWidget(self.spn_bg_frame)
+        r_single.addWidget(self.btn_set_bg_frame)
+        r_single.addStretch(1)
+        bv.addWidget(self.frm_bg_single)
+
+        self.frm_bg_median = QWidget()
+        r_med = QHBoxLayout(self.frm_bg_median)
+        r_med.setContentsMargins(0, 0, 0, 0)
+        r_med.addWidget(QLabel("中值帧数 N:"))
+        self.spn_bg_median_n = QSpinBox()
+        self.spn_bg_median_n.setRange(1, 300)
+        self.spn_bg_median_n.setValue(30)
+        self.spn_bg_median_n.setFixedWidth(72)
+        self.spn_bg_median_n.valueChanged.connect(self._schedule_preprocess_preview)
+        r_med.addWidget(self.spn_bg_median_n)
+        r_med.addWidget(self._hint("(推荐 15~50 帧)"))
+        r_med.addStretch(1)
+        bv.addWidget(self.frm_bg_median)
+
+        r_method = QHBoxLayout()
+        r_method.addWidget(QLabel("扣除方式:"))
+        self.cb_bg_method = self._combo([(v, k) for k, v in BG_SUB_METHODS.items()])
+        self.cb_bg_method.currentIndexChanged.connect(self._schedule_preprocess_preview)
+        r_method.addWidget(self.cb_bg_method, 1)
+        bv.addLayout(r_method)
+
+        self.lbl_bg_info = QLabel("将在矫正预览与导出时应用（背景模型自动缓存）")
+        self.lbl_bg_info.setWordWrap(True)
+        self.lbl_bg_info.setStyleSheet(self._teal_style)
+        bv.addWidget(self.lbl_bg_info)
+
+        self.frm_bg_opts.setVisible(False)
+        lay.addWidget(self.frm_bg_opts)
+        self._update_bg_mode_visibility()
+
+        self.chk_clahe = QCheckBox("启用 CLAHE 局部对比度增强 (提升暗部/颗粒纹理)")
+        self.chk_clahe.toggled.connect(self._on_clahe_toggled)
+        lay.addWidget(self.chk_clahe)
+
+        self.frm_clahe_opts = QWidget()
+        cv_lay = QVBoxLayout(self.frm_clahe_opts)
+        cv_lay.setContentsMargins(14, 2, 0, 0)
+        cv_lay.setSpacing(5)
+        cv_lay.addWidget(self._hint("在背景扣除之后执行；彩色图仅增强明度通道 (Lab L)，不改变色彩。"))
+        r_clahe = QHBoxLayout()
+        r_clahe.addWidget(QLabel("clipLimit:"))
+        self.spn_clahe_clip = QDoubleSpinBox()
+        self.spn_clahe_clip.setRange(0.5, 40.0)
+        self.spn_clahe_clip.setSingleStep(0.5)
+        self.spn_clahe_clip.setDecimals(1)
+        self.spn_clahe_clip.setValue(2.0)
+        self.spn_clahe_clip.setFixedWidth(72)
+        self.spn_clahe_clip.valueChanged.connect(self._schedule_preprocess_preview)
+        r_clahe.addWidget(self.spn_clahe_clip)
+        r_clahe.addWidget(QLabel("网格:"))
+        self.spn_clahe_tile = QSpinBox()
+        self.spn_clahe_tile.setRange(2, 64)
+        self.spn_clahe_tile.setValue(8)
+        self.spn_clahe_tile.setFixedWidth(64)
+        self.spn_clahe_tile.valueChanged.connect(self._schedule_preprocess_preview)
+        r_clahe.addWidget(self.spn_clahe_tile)
+        r_clahe.addWidget(self._hint("×N (默认 2.0, 8×8)"))
+        r_clahe.addStretch(1)
+        cv_lay.addLayout(r_clahe)
+
+        self.frm_clahe_opts.setVisible(False)
+        lay.addWidget(self.frm_clahe_opts)
+
+    # ---- 9. export settings ----
     def _build_export_settings_section(self, rl: QVBoxLayout) -> None:
-        lay = self._group("8. 无损导出设置 (支持多平面独立 + 展开拼接)", rl)
+        lay = self._group("9. 无损导出设置 (支持多平面独立 + 展开拼接)", rl)
         row = QHBoxLayout()
         row.addWidget(QLabel("输出目录:"))
         self.ed_out_dir = QLineEdit()
@@ -857,9 +975,9 @@ class MainWindow(QMainWindow):
             self.chk_images, self.cb_img_fmt, self.chk_video, self.cb_codec,
         )
 
-    # ---- 9. run ----
+    # ---- 10. run ----
     def _build_run_section(self, rl: QVBoxLayout) -> None:
-        lay = self._group("9. 执行导出", rl)
+        lay = self._group("10. 执行导出", rl)
         row = QHBoxLayout()
         self.btn_export = QPushButton("开始批量矫正并导出")
         self.btn_export.setStyleSheet("font-weight: bold;")
@@ -1299,6 +1417,61 @@ class MainWindow(QMainWindow):
     def _invalidate_preview_stabilizer(self) -> None:
         self._preview_stabilizer = None
         self._preview_stab_key = None
+        self._preview_bg_model = None
+        self._preview_bg_key = None
+
+    def _invalidate_preview_bg_model(self) -> None:
+        self._preview_bg_model = None
+        self._preview_bg_key = None
+
+    def _update_bg_mode_visibility(self) -> None:
+        mode = self.cb_bg_mode.currentData() or "median_first_n"
+        self.frm_bg_single.setVisible(mode == "single_frame")
+        self.frm_bg_median.setVisible(mode != "single_frame")
+
+    def _refresh_active_preview_if_visible(self) -> None:
+        if self._updating_ui:
+            return
+        tab = self.tabs.currentIndex()
+        if tab == 1:
+            self._refresh_region_preview(switch_tab=False)
+        elif tab == 2:
+            self._refresh_stitched_preview(switch_tab=False)
+
+    def _schedule_preprocess_preview(self, *_args) -> None:
+        if self._updating_ui:
+            return
+        tab = self.tabs.currentIndex()
+        if tab in (1, 2):
+            self._preprocess_preview_timer.start()
+
+    def _on_bg_sub_toggled(self, checked: bool) -> None:
+        self.frm_bg_opts.setVisible(checked)
+        if not checked:
+            self._invalidate_preview_bg_model()
+        if self._updating_ui:
+            return
+        self._refresh_active_preview_if_visible()
+
+    def _on_bg_mode_changed(self, *_args) -> None:
+        self._update_bg_mode_visibility()
+        self._invalidate_preview_bg_model()
+        if self._updating_ui:
+            return
+        self._refresh_active_preview_if_visible()
+
+    def _on_clahe_toggled(self, checked: bool) -> None:
+        self.frm_clahe_opts.setVisible(checked)
+        if self._updating_ui:
+            return
+        self._refresh_active_preview_if_visible()
+
+    def _set_current_as_bg_frame(self) -> None:
+        if self.video_info is None:
+            QMessageBox.information(self, "提示", "请先加载实验视频。")
+            return
+        self.spn_bg_frame.setValue(self.current_frame_idx)
+        self._set_status(f"已将第 {self.current_frame_idx} 帧设为静态背景扣除参考帧。")
 
     def _sync_stab_roi_ui(self) -> None:
         show = self.chk_stabilize.isChecked() and (self.cb_stab_roi_mode.currentData() == "custom_rois")
@@ -1369,21 +1542,14 @@ class MainWindow(QMainWindow):
                 return None
         return self._stab_ref_cache[cache_key], ref_idx, ("video", self.video_info.path, ref_idx)
 
-    def _estimate_current_frame_stabilization(
-        self, cfg: Optional[MultiPlaneConfig] = None
-    ) -> Optional[tuple[StabilizeFrameResult, np.ndarray]]:
-        """Return (StabilizeFrameResult, ref_bgr) for current experiment frame, or None."""
-        if self.current_frame_bgr is None:
-            return None
-        if cfg is None:
-            cfg = self._build_multi_config()
+    def _ensure_preview_stabilizer(
+        self, cfg: MultiPlaneConfig
+    ) -> Optional[tuple[FrameStabilizer, int, np.ndarray]]:
+        """Ensure preview FrameStabilizer is initialized and return (stabilizer, ref_idx, ref_bgr)."""
         ref_pack = self._get_stab_reference_frame(cfg)
         if ref_pack is None:
             return None
         ref_bgr, ref_idx, ref_id = ref_pack
-        if ref_idx >= 0 and self.current_frame_idx == ref_idx:
-            return make_identity_result(), ref_bgr
-
         enabled = [r for r in cfg.regions if r.enabled]
         polys_key = tuple(
             tuple((round(float(p[0]), 1), round(float(p[1]), 1)) for p in r.src_points)
@@ -1401,8 +1567,72 @@ class MainWindow(QMainWindow):
                 max_shift_px=cfg.stabilize_max_shift_px,
             )
             self._preview_stab_key = key
-        res = self._preview_stabilizer.estimate(self.current_frame_bgr, use_temporal_hint=False)
+        return self._preview_stabilizer, ref_idx, ref_bgr
+
+    def _estimate_current_frame_stabilization(
+        self, cfg: Optional[MultiPlaneConfig] = None
+    ) -> Optional[tuple[StabilizeFrameResult, np.ndarray]]:
+        """Return (StabilizeFrameResult, ref_bgr) for current experiment frame, or None."""
+        if self.current_frame_bgr is None:
+            return None
+        if cfg is None:
+            cfg = self._build_multi_config()
+        pack = self._ensure_preview_stabilizer(cfg)
+        if pack is None:
+            return None
+        stabilizer, ref_idx, ref_bgr = pack
+        if ref_idx >= 0 and self.current_frame_idx == ref_idx:
+            return make_identity_result(), ref_bgr
+        res = stabilizer.estimate(self.current_frame_bgr, use_temporal_hint=False)
         return res, ref_bgr
+
+    def _get_preview_bg_model(self, cfg: MultiPlaneConfig) -> Optional[StaticBackgroundModel]:
+        """Build or return cached StaticBackgroundModel for live preview."""
+        if not cfg.bg_sub_enabled or self.video_info is None:
+            return None
+        stabilizer: Optional[FrameStabilizer] = None
+        stab_ref_idx: Optional[int] = None
+        if cfg.stabilize_enabled:
+            pack = self._ensure_preview_stabilizer(cfg)
+            if pack is not None:
+                stabilizer, stab_ref_idx, _ = pack
+        key = (
+            self.video_info.path,
+            cfg.bg_sub_mode,
+            cfg.bg_sub_frame if cfg.bg_sub_mode == "single_frame" else None,
+            cfg.bg_sub_median_n if cfg.bg_sub_mode != "single_frame" else None,
+            cfg.start_frame if cfg.bg_sub_mode == "median_start_n" else None,
+            cfg.grayscale,
+            cfg.stabilize_enabled,
+            self._preview_stab_key if cfg.stabilize_enabled else None,
+            stab_ref_idx if cfg.stabilize_enabled else None,
+        )
+        if self._preview_bg_model is None or self._preview_bg_key != key:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                bg_model, bg_warnings = build_static_background(
+                    self.video_info.path,
+                    cfg,
+                    info=self.video_info,
+                    stabilizer=stabilizer,
+                    stab_ref_idx=stab_ref_idx,
+                )
+            finally:
+                QApplication.restoreOverrideCursor()
+            self._preview_bg_model = bg_model
+            self._preview_bg_key = key
+            if bg_model is not None:
+                if len(bg_model.frame_indices) == 1:
+                    info_txt = f"已缓存静止帧: 第 {bg_model.frame_indices[0]} 帧"
+                else:
+                    info_txt = (
+                        f"已缓存中值背景: {len(bg_model.frame_indices)} 帧 "
+                        f"(第 {bg_model.frame_indices[0]}~{bg_model.frame_indices[-1]} 帧)"
+                    )
+                if bg_warnings:
+                    info_txt += f" | {bg_warnings[0]}"
+                self.lbl_bg_info.setText(info_txt)
+        return self._preview_bg_model
 
     def _format_stab_info(self, res: StabilizeFrameResult) -> str:
         if res.method == "identity":
@@ -1738,6 +1968,11 @@ class MainWindow(QMainWindow):
 
         self.ed_start.setText("0")
         self.ed_end.setText(str(max_f))
+        self.spn_bg_frame.blockSignals(True)
+        self.spn_bg_frame.setRange(0, max_f)
+        self.spn_bg_frame.setValue(min(self.spn_bg_frame.value(), max_f))
+        self.spn_bg_frame.blockSignals(False)
+        self.lbl_bg_info.setText("将在矫正预览与导出时应用（背景模型自动缓存）")
         self.ed_out_dir.setText(str(Path(path).parent / f"{Path(path).stem}_rectified"))
 
         # Default preview source to experiment video; keep Tab 1 on calibration ref if loaded
@@ -2225,6 +2460,14 @@ class MainWindow(QMainWindow):
             stabilize_ref_mode=self.cb_stab_ref.currentData() or "calib_or_start",
             stabilize_roi_mode=self.cb_stab_roi_mode.currentData() or "auto_outside",
             stabilize_rois=[list(r) for r in self._stab_rois],
+            bg_sub_enabled=self.chk_bg_sub.isChecked(),
+            bg_sub_mode=self.cb_bg_mode.currentData() or "median_first_n",
+            bg_sub_frame=int(self.spn_bg_frame.value()),
+            bg_sub_median_n=int(self.spn_bg_median_n.value()),
+            bg_sub_method=self.cb_bg_method.currentData() or "absdiff",
+            clahe_enabled=self.chk_clahe.isChecked(),
+            clahe_clip_limit=float(self.spn_clahe_clip.value()),
+            clahe_tile_grid=int(self.spn_clahe_tile.value()),
         )
 
     def _apply_multi_config_to_ui(self, cfg: MultiPlaneConfig) -> None:
@@ -2239,6 +2482,7 @@ class MainWindow(QMainWindow):
                 (self.cb_stitch_align, cfg.stitch_align), (self.cb_frame_num, cfg.frame_numbering),
                 (self.cb_stab_motion, cfg.stabilize_motion), (self.cb_stab_ref, cfg.stabilize_ref_mode),
                 (self.cb_stab_roi_mode, cfg.stabilize_roi_mode),
+                (self.cb_bg_mode, cfg.bg_sub_mode), (self.cb_bg_method, cfg.bg_sub_method),
             ):
                 cb.setCurrentIndex(max(0, cb.findData(key)))
             self.chk_gray.setChecked(cfg.grayscale)
@@ -2250,6 +2494,21 @@ class MainWindow(QMainWindow):
             self.chk_stabilize.setChecked(cfg.stabilize_enabled)
             self.frm_stab_opts.setVisible(cfg.stabilize_enabled)
             self._stab_rois = [[float(v) for v in r] for r in (cfg.stabilize_rois or []) if len(r) == 4]
+            self.chk_bg_sub.setChecked(cfg.bg_sub_enabled)
+            self.frm_bg_opts.setVisible(cfg.bg_sub_enabled)
+            self._update_bg_mode_visibility()
+            max_bg_f = self.spn_bg_frame.maximum()
+            bg_f_val = max(0, int(cfg.bg_sub_frame))
+            if self.video_info is not None:
+                bg_f_val = min(bg_f_val, max_bg_f)
+            elif bg_f_val > max_bg_f:
+                self.spn_bg_frame.setMaximum(bg_f_val)
+            self.spn_bg_frame.setValue(bg_f_val)
+            self.spn_bg_median_n.setValue(max(1, min(300, int(cfg.bg_sub_median_n))))
+            self.chk_clahe.setChecked(cfg.clahe_enabled)
+            self.frm_clahe_opts.setVisible(cfg.clahe_enabled)
+            self.spn_clahe_clip.setValue(max(0.5, min(40.0, float(cfg.clahe_clip_limit))))
+            self.spn_clahe_tile.setValue(max(2, min(64, int(cfg.clahe_tile_grid))))
             self.ed_step.setText(str(max(1, int(cfg.frame_step))))
             if self.video_info is None:
                 self.ed_start.setText(str(max(0, int(cfg.start_frame))))
@@ -2381,6 +2640,55 @@ class MainWindow(QMainWindow):
 
     # ====================================================================== preview
 
+    def _rectify_for_preview(
+        self,
+        frame: np.ndarray,
+        geom: dict,
+        cfg: MultiPlaneConfig,
+        stab_m: Optional[np.ndarray],
+        bg_model: Optional[StaticBackgroundModel],
+        clahe_obj,
+        is_video_source: bool,
+    ) -> np.ndarray:
+        h_use = geom["H"].astype(np.float64) @ stab_m if stab_m is not None else geom["H"]
+        rect = rectify_frame(
+            frame,
+            H=h_use,
+            out_w=geom["out_w"],
+            out_h=geom["out_h"],
+            interpolation=cfg.interpolation,
+            grayscale=cfg.grayscale,
+        )
+        apply_bg = bool(cfg.bg_sub_enabled and is_video_source and bg_model is not None)
+        if not (apply_bg or cfg.clahe_enabled):
+            return rect
+        bg_rect: Optional[np.ndarray] = None
+        if apply_bg and bg_model is not None:
+            h_bg = geom["H"].astype(np.float64) @ bg_model.M_to_ref if bg_model.M_to_ref is not None else geom["H"]
+            bg_rect = rectify_frame(
+                bg_model.frame,
+                H=h_bg,
+                out_w=geom["out_w"],
+                out_h=geom["out_h"],
+                interpolation=cfg.interpolation,
+                grayscale=cfg.grayscale,
+            )
+        vm = cv2.warpPerspective(
+            np.full(frame.shape[:2], 255, dtype=np.uint8),
+            h_use,
+            (geom["out_w"], geom["out_h"]),
+            flags=cv2.INTER_NEAREST,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        return postprocess_rectified_frame(
+            rect,
+            cfg,
+            bg_rect=bg_rect,
+            clahe_obj=clahe_obj,
+            valid_mask=vm,
+        )
+
     def _refresh_region_preview(self, switch_tab: bool = True) -> None:
         frame = self._get_preview_frame_bgr()
         if frame is None:
@@ -2389,8 +2697,9 @@ class MainWindow(QMainWindow):
             return
         cfg = self._build_multi_config()
         reg = cfg.regions[self.active_region_idx]
+        is_video_source = (self.cb_prev_source.currentData() or "video") == "video" and frame is self.current_frame_bgr
         stab_m: Optional[np.ndarray] = None
-        if cfg.stabilize_enabled and (self.cb_prev_source.currentData() or "video") == "video" and frame is self.current_frame_bgr:
+        if cfg.stabilize_enabled and is_video_source:
             try:
                 out = self._estimate_current_frame_stabilization(cfg)
                 if out is not None:
@@ -2399,13 +2708,17 @@ class MainWindow(QMainWindow):
                     self.lbl_stab_info.setText(self._format_stab_info(stab_res))
             except Exception:
                 stab_m = None
+        bg_model: Optional[StaticBackgroundModel] = None
+        if cfg.bg_sub_enabled and is_video_source:
+            try:
+                bg_model = self._get_preview_bg_model(cfg)
+            except Exception as exc:
+                self.lbl_bg_info.setText(f"⚠ 背景模型构建失败: {exc}")
+                bg_model = None
+        clahe_obj = create_clahe(cfg.clahe_clip_limit, cfg.clahe_tile_grid) if cfg.clahe_enabled else None
         try:
             geom = compute_output_geometry(reg, ensure_even_for_video=cfg.export_video)
-            h_use = geom["H"].astype(np.float64) @ stab_m if stab_m is not None else geom["H"]
-            rect = rectify_frame(
-                frame, H=h_use, out_w=geom["out_w"], out_h=geom["out_h"],
-                interpolation=cfg.interpolation, grayscale=cfg.grayscale,
-            )
+            rect = self._rectify_for_preview(frame, geom, cfg, stab_m, bg_model, clahe_obj, is_video_source)
         except Exception as exc:
             if switch_tab:
                 QMessageBox.warning(self, "无法生成区域预览", f"[{reg.name}] {exc}")
@@ -2426,8 +2739,9 @@ class MainWindow(QMainWindow):
             return
         cfg = self._build_multi_config()
         enabled = [r for r in cfg.regions if r.enabled]
+        is_video_source = (self.cb_prev_source.currentData() or "video") == "video" and frame is self.current_frame_bgr
         stab_m: Optional[np.ndarray] = None
-        if cfg.stabilize_enabled and (self.cb_prev_source.currentData() or "video") == "video" and frame is self.current_frame_bgr:
+        if cfg.stabilize_enabled and is_video_source:
             try:
                 out = self._estimate_current_frame_stabilization(cfg)
                 if out is not None:
@@ -2436,20 +2750,23 @@ class MainWindow(QMainWindow):
                     self.lbl_stab_info.setText(self._format_stab_info(stab_res))
             except Exception:
                 stab_m = None
+        bg_model: Optional[StaticBackgroundModel] = None
+        if cfg.bg_sub_enabled and is_video_source:
+            try:
+                bg_model = self._get_preview_bg_model(cfg)
+            except Exception as exc:
+                self.lbl_bg_info.setText(f"⚠ 背景模型构建失败: {exc}")
+                bg_model = None
+        clahe_obj = create_clahe(cfg.clahe_clip_limit, cfg.clahe_tile_grid) if cfg.clahe_enabled else None
         try:
             layout = compute_stitched_layout(
                 enabled, direction=cfg.stitch_direction, align=cfg.stitch_align,
                 ensure_even_for_video=cfg.export_video,
             )
-            parts = []
-            for pl in layout["placements"]:
-                h_use = pl["geom"]["H"].astype(np.float64) @ stab_m if stab_m is not None else pl["geom"]["H"]
-                parts.append(
-                    rectify_frame(
-                        frame, H=h_use, out_w=pl["geom"]["out_w"], out_h=pl["geom"]["out_h"],
-                        interpolation=cfg.interpolation, grayscale=cfg.grayscale,
-                    )
-                )
+            parts = [
+                self._rectify_for_preview(frame, pl["geom"], cfg, stab_m, bg_model, clahe_obj, is_video_source)
+                for pl in layout["placements"]
+            ]
             stitched = compose_stitched_frame(parts, layout, grayscale=cfg.grayscale)
         except Exception as exc:
             if switch_tab:
@@ -2680,6 +2997,17 @@ class MainWindow(QMainWindow):
                 f"最大旋转={stab['max_rot_deg']}°, 回退帧={stab['fallback_frames']})"
             )
             details.append(f"    轨迹日志: {Path(stab['trace_csv']).name}")
+        prep = result.get("preprocessing")
+        if prep:
+            bg_p = prep.get("static_background_subtraction") or {}
+            if bg_p.get("enabled"):
+                rng = bg_p.get("used_frame_range")
+                rng_txt = f"第{rng[0]}帧" if rng and rng[0] == rng[1] else (f"第{rng[0]}~{rng[1]}帧({bg_p.get('used_frames_count')}帧)" if rng else "")
+                details.append(f"• 静态背景扣除 ({bg_p.get('mode')}, {bg_p.get('method')}, {rng_txt})")
+            cl_p = prep.get("clahe") or {}
+            if cl_p.get("enabled"):
+                tg = cl_p.get("tile_grid_size") or [8, 8]
+                details.append(f"• CLAHE 局部增强 (clipLimit={cl_p.get('clip_limit')}, 网格={tg[0]}×{tg[1]})")
         QMessageBox.information(self, "导出完成", "\n".join(details))
 
     def _on_export_error(self, message: str) -> None:
@@ -2692,6 +3020,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._stop_play()
         self._scrub_timer.stop()
+        self._preprocess_preview_timer.stop()
         if self.export_thread is not None and self.export_thread.is_alive():
             ans = QMessageBox.question(
                 self, "导出进行中", "当前正在执行批量导出，是否取消导出并退出？",

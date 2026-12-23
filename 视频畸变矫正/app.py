@@ -31,6 +31,8 @@ ensure_dependencies()
 def _run_cli(cli_args: list[str]) -> int:
     """Headless batch rectification mode without initializing Qt."""
     _configure_safe_stdio()
+    from rectifier_core import BG_SUB_METHODS, BG_SUB_MODES, MultiPlaneConfig, export_multi_plane, probe_video
+
     parser = argparse.ArgumentParser(prog="ChuteRectifier", description="斜槽视频透视畸变矫正批处理模式")
     parser.add_argument("--config", required=True, help="标定配置 JSON 文件路径")
     parser.add_argument("--input", required=True, nargs="+", help="一个或多个待矫正视频路径")
@@ -38,9 +40,14 @@ def _run_cli(cli_args: list[str]) -> int:
     parser.add_argument("--start", type=int, default=None, help="覆盖起始帧 (可选)")
     parser.add_argument("--end", type=int, default=None, help="覆盖结束帧 (可选)")
     parser.add_argument("--step", type=int, default=None, help="覆盖帧步长 (可选)")
+    parser.add_argument("--bg-sub", choices=list(BG_SUB_MODES.keys()), default=None, help="启用静态背景扣除模式")
+    parser.add_argument("--bg-frame", type=int, default=None, help="静态背景静止帧号 (single_frame 模式)")
+    parser.add_argument("--bg-median-n", type=int, default=None, help="静态背景中值帧数 N")
+    parser.add_argument("--bg-method", choices=list(BG_SUB_METHODS.keys()), default=None, help="静态背景扣除方式")
+    parser.add_argument("--clahe", action="store_true", help="启用 CLAHE 局部对比度增强")
+    parser.add_argument("--clahe-clip", type=float, default=None, help="CLAHE clipLimit (默认 2.0)")
+    parser.add_argument("--clahe-tile", type=int, default=None, help="CLAHE 网格大小 N×N (默认 8)")
     args = parser.parse_args(cli_args)
-
-    from rectifier_core import MultiPlaneConfig, export_multi_plane, probe_video
 
     cfg_path = Path(args.config)
     if not cfg_path.is_file():
@@ -48,6 +55,21 @@ def _run_cli(cli_args: list[str]) -> int:
         return 1
 
     base_cfg = MultiPlaneConfig.from_dict(json.loads(cfg_path.read_text(encoding="utf-8")))
+    if args.bg_sub is not None:
+        base_cfg.bg_sub_enabled = True
+        base_cfg.bg_sub_mode = args.bg_sub
+    if args.bg_frame is not None:
+        base_cfg.bg_sub_frame = max(0, args.bg_frame)
+    if args.bg_median_n is not None:
+        base_cfg.bg_sub_median_n = max(1, args.bg_median_n)
+    if args.bg_method is not None:
+        base_cfg.bg_sub_method = args.bg_method
+    if args.clahe:
+        base_cfg.clahe_enabled = True
+    if args.clahe_clip is not None:
+        base_cfg.clahe_clip_limit = float(args.clahe_clip)
+    if args.clahe_tile is not None:
+        base_cfg.clahe_tile_grid = max(2, args.clahe_tile)
     multi_inputs = len(args.input) > 1
     out_root = Path(args.output)
 
@@ -108,14 +130,18 @@ def _selftest_impl() -> tuple[int, str]:
     from rectifier_core import (
         MultiPlaneConfig,
         PlaneRegionConfig,
+        apply_clahe,
         build_rectify_plan,
+        build_static_background,
         compute_output_geometry,
         estimate_frame_shift_px,
         export_multi_plane,
         find_ffmpeg_executable,
         make_red_cyan_overlay,
+        postprocess_rectified_frame,
         rectify_frame,
         rectify_frame_with_plan,
+        subtract_static_background,
     )
 
     ffmpeg = find_ffmpeg_executable()
@@ -172,16 +198,25 @@ def _selftest_impl() -> tuple[int, str]:
         diff_idx = win.cb_src_display.findData("diff")
         win.cb_src_display.setCurrentIndex(diff_idx)
 
-        # Exercise Tab 2 preview (with stabilization toggled) + measurement ruler + Tab 3 batch dialog
+        # Exercise Tab 2 preview (with stabilization, BG subtraction, CLAHE toggled) + ruler + Tab 3 batch dialog
         win.chk_stabilize.setChecked(True)
+        win.chk_bg_sub.setChecked(True)
+        win.cb_bg_mode.setCurrentIndex(win.cb_bg_mode.findData("single_frame"))
+        win.spn_bg_frame.setValue(0)
+        win._refresh_region_preview(switch_tab=True)
+        win.cb_bg_mode.setCurrentIndex(win.cb_bg_mode.findData("median_first_n"))
+        win.spn_bg_median_n.setValue(3)
+        win.chk_clahe.setChecked(True)
         win._refresh_region_preview(switch_tab=True)
         win.btn_ruler.setChecked(True)
         win.prev_canvas.ruler_points = ((10.0, 10.0), (110.0, 10.0))
         win.prev_canvas.update()
         pix = win.grab()
-        win.chk_stabilize.setChecked(False)
 
         cfg_for_batch = win._validate_config_for_export()
+        win.chk_stabilize.setChecked(False)
+        win.chk_bg_sub.setChecked(False)
+        win.chk_clahe.setChecked(False)
         if cfg_for_batch is None:
             return 1, "SELFTEST FAIL: config validation returned None"
         dlg = BatchExportDialog(
@@ -411,10 +446,156 @@ def _selftest_impl() -> tuple[int, str]:
         if not ok_stab:
             return 1, f"SELFTEST FAIL: stabilized export check failed ({stab_info})"
 
+        # 7. Static background subtraction (single_frame + first-N median) & CLAHE selftest
+        base_bg = np.full((240, 320, 3), 120, dtype=np.uint8)
+        # Subtle smooth low-contrast textured block in bottom-left for CLAHE check
+        for yy in range(150, 220):
+            val = 100 + ((yy - 150) % 16)
+            base_bg[yy, 30:110] = (val, val, val)
+        # Static background bar at top-left
+        cv2.rectangle(base_bg, (25, 25), (95, 65), (185, 185, 185), -1)
+
+        prep_vid_path = tmp_path / "prep_run.avi"
+        pw = cv2.VideoWriter(str(prep_vid_path), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (320, 240))
+        for i in range(8):
+            f = base_bg.copy()
+            if i == 2:
+                # Transient outlier in frame 2 (must be ignored by median_first_n=5)
+                cv2.circle(f, (80, 110), 10, (255, 255, 255), -1)
+            if i >= 5:
+                # Moving bright particle and dark particle
+                cv2.circle(f, (150 + (i - 5) * 10, 90), 12, (250, 250, 250), -1)
+                cv2.circle(f, (230 + (i - 5) * 10, 90), 12, (10, 10, 10), -1)
+            pw.write(f)
+        pw.release()
+
+        # Verify median_first_n ignores frame-2 outlier and matches clean static background
+        cfg_med = MultiPlaneConfig(bg_sub_enabled=True, bg_sub_mode="median_first_n", bg_sub_median_n=5, grayscale=True)
+        bg_med, _ = build_static_background(str(prep_vid_path), cfg_med)
+        if bg_med is None or len(bg_med.frame_indices) != 5:
+            return 1, "SELFTEST FAIL: median_first_n background build failed"
+        if int(bg_med.frame[110, 80]) > 135:
+            return 1, f"SELFTEST FAIL: median_first_n did not reject transient outlier ({int(bg_med.frame[110, 80])})"
+
+        # Verify single_frame and median_start_n background modes
+        cfg_sf = MultiPlaneConfig(bg_sub_enabled=True, bg_sub_mode="single_frame", bg_sub_frame=0, grayscale=False)
+        bg_sf, _ = build_static_background(str(prep_vid_path), cfg_sf)
+        cfg_sn = MultiPlaneConfig(bg_sub_enabled=True, bg_sub_mode="median_start_n", bg_sub_median_n=3, start_frame=5, grayscale=True)
+        bg_sn, _ = build_static_background(str(prep_vid_path), cfg_sn, start_f=5)
+        if bg_sf is None or bg_sf.frame_indices != [0] or bg_sn is None or bg_sn.frame_indices != [5, 6, 7]:
+            return 1, "SELFTEST FAIL: single_frame / median_start_n indices mismatch"
+
+        # Verify subtraction methods on clean moving particles (exact uint8)
+        f6_clean = base_bg.copy()
+        cv2.circle(f6_clean, (160, 90), 12, (250, 250, 250), -1)
+        cv2.circle(f6_clean, (240, 90), 12, (10, 10, 10), -1)
+        f6_gray = cv2.cvtColor(f6_clean, cv2.COLOR_BGR2GRAY)
+        bg_gray = cv2.cvtColor(base_bg, cv2.COLOR_BGR2GRAY)
+        for meth in ("absdiff", "bright", "dark", "signed"):
+            sub_g = subtract_static_background(f6_gray, bg_gray, meth)
+            sub_c = subtract_static_background(f6_clean, base_bg, meth)
+            if sub_g.shape != f6_gray.shape or sub_c.shape != f6_clean.shape:
+                return 1, f"SELFTEST FAIL: subtract shape mismatch for {meth}"
+            static_val = int(sub_g[45, 50])
+            bright_val = int(sub_g[90, 160])
+            dark_val = int(sub_g[90, 240])
+            if meth == "absdiff" and not (static_val == 0 and bright_val > 100 and dark_val > 90):
+                return 1, f"SELFTEST FAIL: absdiff values {(static_val, bright_val, dark_val)}"
+            if meth == "bright" and not (static_val == 0 and bright_val > 100 and dark_val == 0):
+                return 1, f"SELFTEST FAIL: bright values {(static_val, bright_val, dark_val)}"
+            if meth == "dark" and not (static_val == 0 and bright_val == 0 and dark_val > 90):
+                return 1, f"SELFTEST FAIL: dark values {(static_val, bright_val, dark_val)}"
+            if meth == "signed" and not (static_val == 128 and bright_val > 200 and dark_val < 40):
+                return 1, f"SELFTEST FAIL: signed values {(static_val, bright_val, dark_val)}"
+
+        # Verify CLAHE increases local contrast on gray & BGR, and out-of-frame border remains 0
+        raw_patch = bg_gray[150:220, 30:110]
+        clahe_g = apply_clahe(bg_gray, clip_limit=3.0, tile_grid=8)
+        clahe_c = apply_clahe(base_bg, clip_limit=3.0, tile_grid=8)
+        if float(np.std(clahe_g[150:220, 30:110])) <= float(np.std(raw_patch)) * 1.3 or clahe_c.shape != base_bg.shape:
+            return 1, "SELFTEST FAIL: CLAHE contrast enhancement check failed"
+
+        zero_border_mask = np.zeros_like(bg_gray)
+        zero_border_mask[20:220, 20:300] = 255
+        cfg_mask_guard = MultiPlaneConfig(
+            bg_sub_enabled=True, bg_sub_method="signed", clahe_enabled=True, clahe_clip_limit=2.0, clahe_tile_grid=8
+        )
+        guarded = postprocess_rectified_frame(
+            f6_gray, cfg_mask_guard, bg_rect=bg_gray, valid_mask=zero_border_mask
+        )
+        if int(np.max(guarded[zero_border_mask == 0])) != 0:
+            return 1, "SELFTEST FAIL: postprocess leaked non-zero pixels into invalid border"
+
+        # End-to-end export with bg_sub + CLAHE + JSON round-trip + CLI flags
+        reg_prep = PlaneRegionConfig(
+            src_points=[[40.0, 40.0], [280.0, 40.0], [280.0, 210.0], [40.0, 210.0]],
+            size_mode="pixels",
+            pixel_width=240,
+            pixel_height=170,
+        )
+        cfg_prep = MultiPlaneConfig(
+            regions=[reg_prep],
+            start_frame=5,
+            end_frame=7,
+            grayscale=True,
+            export_images=True,
+            export_video=False,
+            bg_sub_enabled=True,
+            bg_sub_mode="median_first_n",
+            bg_sub_median_n=5,
+            bg_sub_method="absdiff",
+            clahe_enabled=True,
+            clahe_clip_limit=2.5,
+            clahe_tile_grid=8,
+        )
+        cfg_prep_rt = MultiPlaneConfig.from_dict(json.loads(json.dumps(cfg_prep.to_dict())))
+        res_prep = export_multi_plane(str(prep_vid_path), str(tmp_path / "out_prep"), cfg_prep_rt)
+        meta_prep = json.loads(Path(res_prep["metadata_path"]).read_text(encoding="utf-8")).get("preprocessing") or {}
+        bg_meta = meta_prep.get("static_background_subtraction") or {}
+        cl_meta = meta_prep.get("clahe") or {}
+        if (
+            res_prep["written_frames"] != 3
+            or bg_meta.get("used_frames_count") != 5
+            or cl_meta.get("enabled") is not True
+            or cl_meta.get("tile_grid_size") != [8, 8]
+        ):
+            return 1, f"SELFTEST FAIL: preprocessing export metadata mismatch ({meta_prep})"
+
+        cli_prep_out = tmp_path / "out_cli_prep"
+        cli_prep_rc = _run_cli(
+            [
+                "--config",
+                str(cli_cfg_path),
+                "--input",
+                str(prep_vid_path),
+                "--output",
+                str(cli_prep_out),
+                "--start",
+                "5",
+                "--end",
+                "6",
+                "--bg-sub",
+                "median_first_n",
+                "--bg-median-n",
+                "3",
+                "--bg-method",
+                "absdiff",
+                "--clahe",
+                "--clahe-clip",
+                "2.0",
+                "--clahe-tile",
+                "8",
+            ]
+        )
+        cli_prep_meta = json.loads((cli_prep_out / "prep_run_pivlab_calibration.json").read_text(encoding="utf-8"))
+        cli_bg_cnt = (cli_prep_meta.get("preprocessing") or {}).get("static_background_subtraction", {}).get("used_frames_count")
+        if cli_prep_rc != 0 or cli_bg_cnt != 3:
+            return 1, f"SELFTEST FAIL: CLI preprocessing override failed (rc={cli_prep_rc}, bg_cnt={cli_bg_cnt})"
+
         return 0, (
             f"SELFTEST OK: dual-media Qt6 UI, remap(lin<={max_lin_diff},cub_mean={mean_diff:.2f}), "
             f"single({res1['written_frames']}f), multi-odd-stitched({st['output_resolution'][0]}x{st['output_resolution'][1]}), "
-            f"stab(dx={sr.dx_px:.2f},dy={sr.dy_px:.2f},rot={sr.rot_deg:.2f}), CLI OK"
+            f"stab(dx={sr.dx_px:.2f},dy={sr.dy_px:.2f},rot={sr.rot_deg:.2f}), bg_sub+CLAHE OK, CLI OK"
         )
 
 

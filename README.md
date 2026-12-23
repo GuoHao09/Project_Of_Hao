@@ -1,7 +1,7 @@
 # 斜槽视频透视畸变矫正工具
 
 GoPro Linear 模式斜槽 / 多平面视频的 4 点透视矫正与 PIVlab 无损导出工具（基于 **Qt6 / PySide6** 桌面界面）。
-支持：独立标定板照片/视频选点 + 正式实验视频预览导出、机位抖动矫正稳像（单次重采样无损锁定）、红青叠图机位偏移检查、预览物理测量尺、矫正区域与导出区域分离、多平面展开拼接、同机位多视频批量队列与无头 CLI 批处理。
+支持：独立标定板照片/视频选点 + 正式实验视频预览导出、机位抖动矫正稳像（单次重采样无损锁定）、红青叠图机位偏移检查、静态背景扣除（选定静止帧 / 前 N 帧中值）、CLAHE 局部对比度增强、预览物理测量尺、矫正区域与导出区域分离、多平面展开拼接、同机位多视频批量队列与无头 CLI 批处理。
 
 详细用法见 [视频畸变矫正/使用说明.md](视频畸变矫正/使用说明.md)。
 
@@ -29,15 +29,20 @@ python 视频畸变矫正/app.py
 
 | 选项 | 作用 |
 | --- | --- |
-| `--config <json> --input <v1> [v2 ...] --output <dir>` | 无界面批量命令行导出（可搭配 `--start` / `--end` / `--step` 覆盖帧范围） |
+| `--config <json> --input <v1> [v2 ...] --output <dir>` | 无界面批量命令行导出（可搭配 `--start` / `--end` / `--step` 覆盖帧范围；支持 `--bg-sub` / `--bg-frame` / `--bg-median-n` / `--bg-method` 与 `--clahe` / `--clahe-clip` / `--clahe-tile`） |
 | `--check-deps` | 仅检查依赖并报告，不安装、不启动界面 |
 | `--yes` / `-y` | 缺库时不询问，直接安装 |
 | `--no-auto-install` | 缺库时只提示，不安装（也可设环境变量 `RECTIFIER_NO_AUTO_INSTALL=1`） |
-| `--selftest` | 无界面自检（测试 Qt6 窗口渲染 + 双素材 + 批量队列 + 生成小视频并完整导出一遍），CI 用 |
+| `--selftest` | 无界面自检（测试 Qt6 窗口渲染 + 双素材 + 批量队列 + 稳像 + 静态背景扣除 + CLAHE + 生成小视频并完整导出一遍），CI 用 |
 
-## 下载可执行文件 (无需安装 Python)
+## 下载可执行文件 (无需安装 Python，绿色目录版)
 
-在仓库的 **Actions → Build** 页面下载对应系统的构建产物，或在 **Releases** 下载 `ChuteRectifier-windows.zip` / `-linux.zip` / `-macos.zip`，解压后直接运行 `ChuteRectifier`。
+在仓库的 **Actions → Build** 页面下载对应系统的构建产物，或在 **Releases** 下载 `ChuteRectifier-windows.zip` / `-linux.zip` / `-macos.zip`。
+软件采用 **目录版 (`--onedir`) + `.zip` 便携压缩包** 分发（秒开无单文件解压延迟）：
+
+1. 将 `.zip` 完整解压（压缩包内自带 `ChuteRectifier/` 文件夹）；
+2. 打开 `ChuteRectifier` 文件夹，双击运行 `ChuteRectifier.exe`（Linux/macOS 为 `./ChuteRectifier`）；
+3. **请勿单独移出主程序 `.exe`**，需与同目录下的 `_internal` 文件夹保持在一起。
 
 ## GitHub Actions 构建
 
